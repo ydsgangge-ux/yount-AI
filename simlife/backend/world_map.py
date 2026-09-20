@@ -58,6 +58,15 @@ class WorldRegion:
         self.is_blank: bool = False             # 是否为空白区域（待LLM生成）
         self.world_boss_id: Optional[str] = None  # 所属世界BOSS id（若本区域是世界BOSS领地）
         self.world_boss_stage: str = ""         # 领地阶段：铺垫/势力/对峙（供叙事区分）
+        # ── 领地系统字段（阶段2）──
+        self.owner: Optional[str] = None        # 归属：None=中立 / "player" / 势力id
+        self.home: bool = False                 # 是否玩家家园所在区域
+        self.garrison: int = 0                  # 驻军兵力
+        self.population: int = 0                # 区域人口（决定税入/兵源/摩擦强度）
+        self.war_power: int = 0                 # 区域战力（守军强度：占领难度/摩擦频率）
+        # ── 野区清剿字段（阶段：无主野区用个人战斗清剿到≤10%可占领）──
+        self.wild_beasts: Optional[int] = None       # 野区野怪总数（None=未生成，仅中立区有意义）
+        self.wild_beasts_left: Optional[int] = None  # 剩余野怪数（None=未生成）
 
     def to_dict(self) -> Dict:
         return {
@@ -80,6 +89,13 @@ class WorldRegion:
             "is_blank": self.is_blank,
             "world_boss_id": self.world_boss_id,
             "world_boss_stage": self.world_boss_stage,
+            "owner": self.owner,
+            "home": self.home,
+            "garrison": self.garrison,
+            "population": self.population,
+            "war_power": self.war_power,
+            "wild_beasts": self.wild_beasts,
+            "wild_beasts_left": self.wild_beasts_left,
         }
 
     @classmethod
@@ -105,6 +121,13 @@ class WorldRegion:
         r.is_blank = data.get("is_blank", False)
         r.world_boss_id = data.get("world_boss_id")
         r.world_boss_stage = data.get("world_boss_stage", "")
+        r.owner = data.get("owner")
+        r.home = bool(data.get("home", False))
+        r.garrison = _to_int(data.get("garrison", 0))
+        r.population = _to_int(data.get("population", 0))
+        r.war_power = _to_int(data.get("war_power", 0))
+        r.wild_beasts = data.get("wild_beasts")
+        r.wild_beasts_left = data.get("wild_beasts_left")
         return r
 
 
@@ -238,6 +261,10 @@ class WorldMap:
                         "explored": region.explored,
                         "danger_level": region.danger_level if region.explored else 0,
                         "region_type": region.region_type if region.explored else "unknown",
+                        "owner": region.owner if region.explored else None,
+                        "garrison": region.garrison if region.explored else 0,
+                        "population": region.population if region.explored else 0,
+                        "war_power": region.war_power if region.explored else 0,
                         "x": region.x,
                         "y": region.y,
                         "can_move": can_move,
@@ -267,6 +294,11 @@ class WorldMap:
                 "explored": r.explored,
                 "danger_level": r.danger_level,
                 "region_type": r.region_type,
+                "owner": r.owner,
+                "home": r.home,
+                "garrison": r.garrison,
+                "population": r.population,
+                "war_power": r.war_power,
             })
 
         return {

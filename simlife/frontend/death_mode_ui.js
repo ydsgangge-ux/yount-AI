@@ -225,6 +225,8 @@ const DeathModeUI = {
         <div style="display:flex;gap:8px;align-items:center;">
           <span id="dm-auto-refresh" style="font-size:11px;color:#3fb950;">● 自动刷新</span>
           <button id="dm-life-btn" style="padding:4px 12px;background:#1a2a3a;border:1px solid #58a6ff;border-radius:6px;color:#58a6ff;cursor:pointer;font-size:12px;">🎒 生活技能</button>
+          <button id="dm-home-btn" style="padding:4px 12px;background:#1a3a1a;border:1px solid #3fb950;border-radius:6px;color:#3fb950;cursor:pointer;font-size:12px;">🏰 家园</button>
+          <button id="dm-realm-btn" style="padding:4px 12px;background:#2a1a3a;border:1px solid #a371f7;border-radius:6px;color:#a371f7;cursor:pointer;font-size:12px;">⚔️ 军事</button>
           <button id="dm-exit" style="padding:4px 12px;background:#21262d;border:1px solid #30363d;border-radius:6px;color:#c9d1d9;cursor:pointer;font-size:12px;">退出</button>
         </div>
       </div>
@@ -270,6 +272,22 @@ const DeathModeUI = {
         window.LifeSkillsUI.open();
       } else {
         alert('生活技能模块未加载');
+      }
+    });
+
+    panel.querySelector('#dm-home-btn').addEventListener('click', () => {
+      if (window.HomeUI) {
+        window.HomeUI.open();
+      } else {
+        alert('家园模块未加载');
+      }
+    });
+
+    panel.querySelector('#dm-realm-btn').addEventListener('click', () => {
+      if (window.RealmUI) {
+        window.RealmUI.open();
+      } else {
+        alert('军事模块未加载');
       }
     });
 
@@ -957,6 +975,8 @@ const DeathModeUI = {
       move:         { icon: '🗺️', color: '#3fb950', label: '移动' },
       npc_interact: { icon: '💬', color: '#d29922', label: 'NPC交互' },
       life_skill:   { icon: '🧰', color: '#b48cff', label: '生活技能' },
+      home:         { icon: '🏰', color: '#58a6ff', label: '家园' },
+      realm:        { icon: '🛡️', color: '#f0883e', label: '军事领地' },
     };
     const cfg = typeConfig[type] || typeConfig.action;
 
@@ -1102,6 +1122,12 @@ const DeathModeUI = {
             ? `<div style="flex:1 1 100%;color:#8b949e;line-height:1.5;">${k}：${this._replaceYou(str)}</div>`
             : `<span style="color:#8b949e;">${k}：<span style="color:#c9d1d9;">${this._replaceYou(str)}</span></span>`;
         }).join('')}</div>` : ''}`;
+    }
+    else if (type === 'home' || type === 'realm') {
+      // 家园 / 军事领地操作：标题已带类别图标前缀，正文显示完整描述
+      const title = (d.action || '').replace(/^[🏰🛡️⚔️]\s*/, '');
+      content = `<div style="color:#c9d1d9;font-size:13px;font-weight:600;">${title || '操作记录'}</div>
+        ${d.narrative ? `<div style="font-size:12px;color:#8b949e;line-height:1.5;margin-top:2px;">${this._replaceYou(d.narrative)}</div>` : ''}`;
     }
 
     return `

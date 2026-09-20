@@ -2719,6 +2719,181 @@ def api_death_mode_life_sell_fish(data: dict):
             "gold": state["character"]["gold"], "fish_caught": ls["fish_caught"]}
 
 
+# ══════════════════════════════════════════════════════
+# 家园系统 API（房产/种菜/储物箱/店铺/睡觉）
+# ══════════════════════════════════════════════════════
+
+def _home_payload(engine, state) -> dict:
+    """家园接口统一返回体：视图 + 当前区域信息 + 金币"""
+    from simlife.backend import home_system as HS
+    payload = HS.get_home_view(state, engine.world_map)
+    char = state.get("character", {})
+    payload["gold"] = char.get("gold", 0)
+    payload["food_sell_price"] = HS.FOOD_SELL_PRICE
+    cur = engine.world_map.get_current_region() if engine.world_map else None
+    payload["current_region"] = {
+        "id": cur.region_id, "name": cur.name, "region_type": cur.region_type,
+        "danger_level": cur.danger_level,
+    } if cur else None
+    payload["has_home_here"] = bool(cur and HS.find_home(state, cur.region_id))
+    if cur and not payload["has_home_here"]:
+        payload["buy_price"] = HS.house_price(cur)
+    # 共享背包（按名称合并，供储物箱存入列表使用）
+    _agg = {}
+    for it in state.get("shared_inventory", []):
+        nm = it.get("name", "")
+        if not nm:
+            continue
+        _agg.setdefault(nm, {"name": nm, "qty": 0})["qty"] += max(1, int(it.get("qty", 1) or 1))
+    payload["shared_inventory"] = list(_agg.values())
+    return payload
+
+
+@app.get("/api/death-mode/home")
+def api_death_mode_home():
+    """获取家园状态（多套房产/菜地/储物箱/店铺）"""
+    from simlife.backend import home_system as HS
+    engine, state = _life_engine()
+    if not state:
+        return {"error": "no_game"}
+    HS.ensure_homes(state)
+    return _home_payload(engine, state)
+
+
+@app.post("/api/death-mode/home/action")
+def api_death_mode_home_action(data: dict):
+    """家园操作：buy/upgrade/sleep/plant/harvest/sell_food/shop/storage_put/storage_take"""
+    from simlife.backend import home_system as HS
+    engine, state = _life_engine()
+    if not state:
+        return {"error": "no_game"}
+    HS.ensure_homes(state)
+    op = data.get("op", "")
+    cur = engine.world_map.get_current_region() if engine.world_map else None
+    if not cur:
+        return {"error": "no_region", "message": "无法定位当前区域"}
+    home = HS.find_home(state, cur.region_id)
+    char = state.get("character", {})
+
+    r = None
+    if op == "buy":
+        r = HS.buy_home(state, cur, char)
+    elif op == "upgrade":
+        if not home:
+            return {"error": "no_home", "message": "当前区域没有你的房产"}
+        r = HS.upgrade_home(state, home, char)
+    elif op == "sleep":
+        if not home:
+            return {"error": "no_home", "message": "当前区域没有你的房产"}
+        r = HS.sleep_at_home(state, home, cur)
+    elif op == "plant":
+        if not home:
+            return {"error": "no_home", "message": "当前区域没有你的房产"}
+        r = HS.plant_crop(state, home, data.get("crop", "小麦"))
+    elif op == "harvest":
+        if not home:
+            return {"error": "no_home", "message": "当前区域没有你的房产"}
+        r = HS.harvest_plots(state, home)
+    elif op == "sell_food":
+        if not home:
+            return {"error": "no_home", "message": "当前区域没有你的房产"}
+        r = HS.sell_food(state, home, data.get("qty"))
+    elif op == "shop":
+        if not home:
+            return {"error": "no_home", "message": "当前区域没有你的房产"}
+        r = HS.collect_shop(state, home)
+    elif op == "hire_farmer":
+        if not home:
+            return {"error": "no_home", "message": "当前区域没有你的房产"}
+        r = HS.hire_farmer(state, home, char)
+    elif op == "hire_steward":
+        if not home:
+            return {"error": "no_home", "message": "当前区域没有你的房产"}
+        r = HS.hire_steward(state, home, char)
+    elif op == "storage_put":
+        if not home:
+            return {"error": "no_home", "message": "当前区域没有你的房产"}
+        r = HS.storage_deposit(state, home, data.get("item", ""), data.get("qty", 1))
+    elif op == "storage_take":
+        if not home:
+            return {"error": "no_home", "message": "当前区域没有你的房产"}
+        r = HS.storage_withdraw(state, home, data.get("item", ""), data.get("qty", 1))
+    else:
+        return {"error": "bad_op", "message": f"未知操作：{op}"}
+
+    if r and r.get("ok"):
+        engine._log_action("home", {"action": f"🏰 {r['msg'][:30]}", "narrative": r["msg"], "description": r["msg"]})
+        engine._save()
+    return {"success": bool(r and r.get("ok")), "message": (r or {}).get("msg", "操作失败"),
+            "payload": _home_payload(engine, state)}
+
+
+# ══════════════════════════════════════════════════════
+# 领地系统 API（资源人口/兵营招兵/军团战/领地地图）
+# ══════════════════════════════════════════════════════
+
+def _realm_payload(engine, state) -> dict:
+    """领地接口统一返回体：视图 + 个人金币（与金库对照）"""
+    from simlife.backend import realm_system as RS
+    payload = RS.get_realm_view(state, engine.world_map)
+    payload["gold"] = state.get("character", {}).get("gold", 0)
+    return payload
+
+
+@app.get("/api/death-mode/realm")
+def api_death_mode_realm():
+    """获取领地状态（资源/领地/兵营/军队/势力/当前区域）"""
+    engine, state = _life_engine()
+    if not state:
+        return {"error": "no_game"}
+    # 懒结算：世界持续运转，玩家不在也按天收税/扣粮
+    from simlife.backend.realm_system import settle_realm_by_day
+    try:
+        settle_realm_by_day(state, engine.world_map)
+    except Exception:
+        pass
+    return _realm_payload(engine, state)
+
+
+@app.post("/api/death-mode/realm/action")
+def api_death_mode_realm_action(data: dict):
+    """领地操作：tax/recruit/upgrade_barracks/battle/claim"""
+    from simlife.backend import realm_system as RS
+    engine, state = _life_engine()
+    if not state:
+        return {"error": "no_game"}
+    RS.ensure_realm(state, engine.world_map)
+    op = data.get("op", "")
+    char = state.get("character", {})
+    r = None
+    if op == "tax":
+        r = RS.collect_tax(state, engine.world_map)
+    elif op == "recruit_peasants":
+        r = RS.recruit_peasants(state, data.get("count", 1), char)
+    elif op == "recruit":
+        r = RS.recruit_units(state, data.get("job", ""), data.get("count", 1), char)
+    elif op == "upgrade_barracks":
+        r = RS.upgrade_barracks(state, char)
+    elif op == "set_labor":
+        r = RS.set_labor(state, data.get("labor") or {})
+    elif op == "build_barracks":
+        r = RS.build_barracks(state, data.get("region_id", ""), char, engine.world_map)
+    elif op == "build_house":
+        r = RS.build_house(state, data.get("region_id", ""), char, engine.world_map)
+    elif op == "battle":
+        r = RS.battle_region(state, engine.world_map)
+    elif op == "claim":
+        r = RS.claim_region(state, engine.world_map)
+    else:
+        return {"error": "bad_op", "message": f"未知操作：{op}"}
+
+    if r and r.get("ok"):
+        engine._log_action("realm", {"action": f"⚔️ {r['msg'][:30]}", "narrative": r["msg"], "description": r["msg"]})
+        engine._save()
+    return {"success": bool(r and r.get("ok")), "message": (r or {}).get("msg", "操作失败"),
+            "payload": _realm_payload(engine, state)}
+
+
 @app.post("/api/death-mode/scene")
 def api_death_mode_scene():
     """生成新场景"""

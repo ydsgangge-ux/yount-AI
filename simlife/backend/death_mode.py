@@ -273,6 +273,14 @@ class DeathModeEngine:
         if self.state and not self.state.get("life_state"):
             from simlife.backend.life_skills import ensure_life_state
             ensure_life_state(self.state)
+        # 兼容旧存档：确保家园系统字段存在（homes 列表）
+        if self.state:
+            from simlife.backend.home_system import ensure_homes
+            ensure_homes(self.state)
+        # 兼容旧存档：确保领地系统字段存在（realm/factions + 区域战力人口）
+        if self.state:
+            from simlife.backend.realm_system import ensure_realm
+            ensure_realm(self.state, self.world_map)
         # 迁移旧存档：技能中文名 → ID
         if self.state:
             _need_save = False
@@ -683,6 +691,9 @@ class DeathModeEngine:
             "npc_death_records": state.get("npc_death_records", []),
             "shared_inventory": state.get("shared_inventory", []),
             "life_state": state.get("life_state", {}),
+            "home": self._home_view_safe(),
+            "homes_count": len(state.get("homes", []) or []),
+            "realm": self._realm_view_safe(),
             "user_character": state.get("user_character", {}),
             "death_pending": state.get("death_pending", False),
             "death_who": state.get("death_who"),
@@ -911,6 +922,230 @@ class DeathModeEngine:
                "scene_change": False, "sold_item": name, "sold_qty": qty}
         self._record_history_and_save(state, action, res["narrative"], "trade", None, res)
         return res
+
+    # ── 家园指令：买房/修房/睡觉/储物箱/种菜/店铺 ──
+    # 除买房外，均要求当前区域有玩家房产才拦截；否则返回 None 走常规流程，
+    # 避免把"睡觉""收获"这类泛用词在野外也劫走（野外睡觉=普通扎营休息）。
+    def _handle_home_action(self, state: Dict, action: str) -> Optional[Dict]:
+        from simlife.backend.home_system import (
+            ensure_homes, find_home, buy_home, upgrade_home, sleep_at_home,
+            plant_crop, harvest_plots, sell_food, collect_shop,
+            storage_deposit, storage_withdraw, get_home_view,
+        )
+        a = (action or "").strip()
+        if not a or state.get("in_combat"):
+            return None
+        region = self.world_map.get_current_region() if self.world_map else None
+        if not region:
+            return None
+        rid = region.region_id
+        ensure_homes(state)
+        home = find_home(state, rid)
+
+        # ── 买房 ──
+        if any(k in a for k in ("买房", "买房子", "买宅子", "买宅", "购宅", "置业",
+                                "置办房产", "买套房子", "买块地盖", "买座宅")):
+            if home:
+                return self._home_result(state, a, "这片区域已经有你的宅子了，要不修房子？",
+                                         self._home_view_safe())
+            r = buy_home(state, region, state["character"])
+            return self._home_result(state, a, r["msg"], self._home_view_safe(),
+                                     record=r["ok"])
+        # ── 修房/扩建 ──
+        if any(k in a for k in ("修房", "修房子", "翻修", "扩建", "装修",
+                                "升级房屋", "加盖", "盖二楼", "加层")):
+            if not home:
+                return None
+            r = upgrade_home(state, home, state["character"])
+            return self._home_result(state, a, r["msg"], self._home_view_safe(),
+                                     record=r["ok"])
+        # ── 睡觉（自家） ──
+        if any(k in a for k in ("睡觉", "睡一觉", "就寝", "睡下", "回房睡",
+                                "回家睡", "进房睡", "歇息")):
+            if not home:
+                # "回家睡"明确想去自家：没在家区域时给引导；单纯"睡觉"在野外放行
+                if any(k in a for k in ("回家睡", "回房睡", "进房睡")):
+                    return self._home_result(state, a, "这里不是你的宅子。想回家睡觉，先回到有房产的区域吧。",
+                                             self._home_view_safe(), record=False)
+                return None
+            r = sleep_at_home(state, home, region)
+            return self._home_result(state, a, r["msg"], self._home_view_safe())
+        # ── 储物箱 ──
+        if any(k in a for k in ("储物箱", "仓库", "箱子", "储物")):
+            if not home:
+                return None
+            _put = any(k in a for k in ("存", "放进", "放入", "收进", "存入", "寄放"))
+            _take = any(k in a for k in ("取", "拿", "拿出", "取出", "拿出来", "搬出"))
+            if _put:
+                for it in state.get("shared_inventory", []):
+                    nm = it.get("name", "")
+                    if nm and nm in a:
+                        r = storage_deposit(state, home, nm)
+                        return self._home_result(state, a, r["msg"], self._home_view_safe(), record=r["ok"])
+            elif _take:
+                for it in home.get("storage", {}).get("items", []):
+                    nm = it.get("name", "")
+                    if nm and nm in a:
+                        r = storage_withdraw(state, home, nm)
+                        return self._home_result(state, a, r["msg"], self._home_view_safe(), record=r["ok"])
+            # 只提储物箱未指定物品 → 给个状态概览
+            from simlife.backend.home_system import storage_capacity
+            _n = len(home.get("storage", {}).get("items", []))
+            _cap = storage_capacity(home)
+            return self._home_result(state, a,
+                                     f"宅子的储物箱里存着 {_n} 种物品（容量 {_cap}）。"
+                                     f"想存取就说「把XX放进储物箱 / 从储物箱拿XX」。",
+                                     self._home_view_safe(), record=False)
+        # ── 种菜 / 收菜 ──
+        if any(k in a for k in ("收菜", "收成", "收获", "收割", "采摘")):
+            if not home:
+                return None
+            r = harvest_plots(state, home)
+            return self._home_result(state, a, r["msg"], self._home_view_safe(), record=r["ok"])
+        if any(k in a for k in ("种", "播种", "下地", "种植")):
+            if not home:
+                return None
+            from simlife.backend.home_system import CROP_BY_NAME
+            crop = next((nm for nm in CROP_BY_NAME if nm in a), "小麦")
+            r = plant_crop(state, home, crop)
+            return self._home_result(state, a, r["msg"], self._home_view_safe(), record=r["ok"])
+        # ── 店铺 ──
+        if any(k in a for k in ("店铺", "开店", "收店", "店里的钱", "店面")):
+            if not home:
+                return None
+            r = collect_shop(state, home)
+            return self._home_result(state, a, r["msg"], self._home_view_safe(), record=r["ok"])
+        return None
+
+    def _home_view_safe(self) -> dict:
+        try:
+            from simlife.backend.home_system import get_home_view
+            return get_home_view(self.state, self.world_map)
+        except Exception:
+            return {}
+
+    def _home_result(self, state: Dict, action: str, msg: str, home_view: dict, record: bool = True) -> Dict:
+        """家园指令统一返回结构；成功才记录行动历史并保存"""
+        res = {"narrative": msg, "in_combat": False, "message": msg, "scene_change": False}
+        if home_view:
+            res["home"] = home_view
+        if record:
+            self._log_action("home", {
+                "action": f"🏰 {msg[:30]}",
+                "narrative": msg,
+                "description": msg,
+            })
+            self._save()
+            self._record_history_and_save(state, action, msg, "home", None, res)
+        return res
+
+    # ── 领地指令：收税/招兵/兵营/军团战攻打/领地总览 ──
+    # 军团战攻打用强军事词（攻城/出兵/占领…）触发，避免把"攻打狼群"这类个人战斗意图劫走。
+    def _handle_realm_action(self, state: Dict, action: str) -> Optional[Dict]:
+        from simlife.backend.realm_system import (
+            ensure_realm, settle_realm_by_day, collect_tax, recruit_units, recruit_peasants,
+            upgrade_barracks, battle_region, claim_region, JOB_NAMES,
+        )
+        a = (action or "").strip()
+        if not a or state.get("in_combat"):
+            return None
+        if not self.world_map:
+            return None
+        ensure_realm(state, self.world_map)
+        # 领地按天惰性结算（世界持续运转），保证视图/指令看到最新数值
+        settle_realm_by_day(state, self.world_map)
+
+        # ── 招农民（花个人金币攒人口兵源，无领地也能起步）──
+        if any(k in a for k in ("招农民", "招募农民", "雇农", "招村民", "雇几个农民", "招些农民", "开荒")) \
+                or ("招募" in a and "农民" in a):
+            import re as _re
+            count = 1
+            _m = _re.search(r"(\d+)", a)
+            if _m:
+                count = max(1, min(50, int(_m.group(1))))
+            r = recruit_peasants(state, count, state["character"], self.world_map)
+            return self._realm_result(state, a, r["msg"], record=r["ok"])
+        # ── 收税 ──
+        if any(k in a for k in ("收税", "征税", "查税", "盘点税收")):
+            r = collect_tax(state, self.world_map)
+            return self._realm_result(state, a, r["msg"], record=True)
+        # ── 升级兵营 ──
+        if any(k in a for k in ("升级兵营", "扩建兵营", "兵营升级")):
+            r = upgrade_barracks(state, state["character"])
+            return self._realm_result(state, a, r["msg"], record=r["ok"])
+        # ── 招兵（"招募10名战士"）──
+        # 「招募」单独出现可能是对NPC/队友的意图，须带上兵种名才算招兵，避免劫持剧情
+        _is_recruit = (any(k in a for k in ("招兵", "征兵", "募兵", "招新兵", "扩军", "招兵买马"))
+                       or ("招募" in a and any(nm in a for nm in JOB_NAMES.values())))
+        if _is_recruit:
+            import re as _re
+            count = 1
+            _m = _re.search(r"(\d+)", a)
+            if _m:
+                count = max(1, min(50, int(_m.group(1))))
+            _names = list(JOB_NAMES.values())
+            _job = next((nm for nm in _names if nm in a), "")
+            if not _job:
+                view = self._realm_view_safe()
+                _jobs = "、".join(j["name"] for j in view.get("unlocked_jobs", []))
+                return self._realm_result(state, a,
+                                          f"想招哪种兵？可招募：{_jobs}。说「招募10名战士」即可。"
+                                          f"（金库 {view.get('resources', {}).get('gold', 0)} 金，人口 {view.get('resources', {}).get('population', 0)}）",
+                                          record=False)
+            r = recruit_units(state, _job, count, state["character"])
+            return self._realm_result(state, a, r["msg"], record=r["ok"])
+        # ── 兵营查看 ──
+        if any(k in a for k in ("兵营", "看看兵力", "军队情况")):
+            view = self._realm_view_safe()
+            _jobs = "、".join(j["name"] for j in view.get("unlocked_jobs", []))
+            msg = (f"⚔️ 兵营 Lv.{view.get('barracks_level', 1)}（上限 {view.get('barracks_limit', 0)} 兵）。"
+                   f"现有兵力 {view.get('army_total', 0)}（战力 {view.get('army_power', 0)}），日耗粮 {view.get('food_cost_per_day', 0)}。"
+                   f"可招募：{_jobs}。金库 {view.get('resources', {}).get('gold', 0)} 金，人口 {view.get('resources', {}).get('population', 0)}。"
+                   f"说「招募10名战士」招兵，说「升级兵营」扩军。")
+            return self._realm_result(state, a, msg, record=False)
+        # ── 军团战攻打/占领当前区域 ──
+        # 说「占领」→ 无主野区清剿完直接占领（否则返回清剿提示）；其余攻打词走军团战
+        if any(k in a for k in ("攻城", "出兵", "派兵", "率军", "带兵攻打", "占领",
+                                "攻打这个区域", "攻打这块地", "攻打此地", "攻打这里",
+                                "军团战", "攻占", "拿下这片区域", "拿下这个区域", "拿下这块地",
+                                "拿下此地")):
+            r = claim_region(state, self.world_map) if "占领" in a else battle_region(state, self.world_map)
+            return self._realm_result(state, a, r["msg"], record=r["ok"])
+        # ── 领地总览 ──
+        if any(k in a for k in ("查看领地", "我的领地", "领地情况", "看看领地", "军事概况", "我的地盘")):
+            view = self._realm_view_safe()
+            res = view.get("resources", {})
+            _names = "、".join(r["name"] for r in view.get("regions", [])) or "（尚无领地）"
+            msg = (f"🏰 领地：{_names}。金库 {res.get('gold', 0)} 金，粮仓 {res.get('food', 0)}，"
+                   f"人口 {res.get('population', 0)}/{res.get('population_max', 0)}。"
+                   f"每日税收：金币+{view.get('tax_per_day', {}).get('gold', 0)}，粮食+{view.get('tax_per_day', {}).get('food', 0)}。")
+            return self._realm_result(state, a, msg, record=False)
+        return None
+
+    def _realm_view_safe(self) -> dict:
+        try:
+            from simlife.backend.realm_system import get_realm_view
+            return get_realm_view(self.state, self.world_map)
+        except Exception:
+            return {}
+
+    def _realm_result(self, state: Dict, action: str, msg: str, record: bool = True) -> Dict:
+        """领地指令统一返回结构；成功才记录行动历史并保存"""
+        res = {"narrative": msg, "in_combat": False, "message": msg, "scene_change": False}
+        try:
+            res["realm"] = self._realm_view_safe()
+        except Exception:
+            pass
+        if record:
+            self._log_action("realm", {
+                "action": f"⚔️ {msg[:30]}",
+                "narrative": msg,
+                "description": msg,
+            })
+            self._save()
+            self._record_history_and_save(state, action, msg, "realm", None, res)
+        return res
+
 
     def _eat_food_from_action(self, state: Dict, action: str, sender: str = "user") -> Optional[Dict]:
         """对话触发"吃菜"：输入中提及料理/鱼名（如"吃清汤鱼片蘑菇"）时直接食用。
@@ -1241,6 +1476,18 @@ class DeathModeEngine:
             _sell_result = self._sell_fish_from_action(state, action)
             if _sell_result:
                 return _sell_result
+
+        # ── 自由行动家园指令：买房/修房/睡觉/储物箱/种菜/店铺 ──
+        if not in_combat and action:
+            _home_result = self._handle_home_action(state, action)
+            if _home_result:
+                return _home_result
+
+        # ── 自由行动领地指令：收税/招兵/兵营/军团战攻打/领地总览 ──
+        if not in_combat and action:
+            _realm_result = self._handle_realm_action(state, action)
+            if _realm_result:
+                return _realm_result
 
         # 恢复/使用物品意图 → 不触发扫荡
         restore_keywords = ("药水", "恢复", "治疗", "疗伤", "使用", "喝", "服用", "补给",
@@ -2711,6 +2958,22 @@ class DeathModeEngine:
                     result["world_sim_events"] = _sim_msgs
         except Exception as _sim_e:
             print(f"[DeathMode] 世界模拟自转异常: {_sim_e}")
+
+        # 领地自转：按天收税/人口/口粮结算（世界持续运转，玩家不在也照常结算）
+        try:
+            from simlife.backend.realm_system import settle_realm_by_day
+            _realm_events = settle_realm_by_day(state, self.world_map)
+            if _realm_events:
+                _realm_msgs = []
+                for _ev in _realm_events:
+                    if _ev.get("type") == "tax":
+                        _realm_msgs.append(f"【领地】收税到账：金币+{_ev.get('gold', 0)}，粮食+{_ev.get('food', 0)}（{_ev.get('regions', 0)}块领地累计{_ev.get('days', 0)}天）")
+                    elif _ev.get("type") == "desert":
+                        _realm_msgs.append(f"【领地】粮仓见底，{_ev.get('deserters', 0)}名士兵逃散")
+                if _realm_msgs:
+                    result["realm_events"] = _realm_msgs
+        except Exception as _realm_e:
+            print(f"[DeathMode] 领地结算异常: {_realm_e}")
 
         # 系列结局弧结算：已触发的系列结局 → 刷新区域剧情（如"村子已毁"）+ 取消该系列进行中指引
         try:
@@ -4969,6 +5232,12 @@ class DeathModeEngine:
         self._sync_party_state(state, party_in_combat)
         self._clear_transient_buffs(state)
 
+        # 野区清剿：个人战斗全灭敌人 → 扣除当前无主野区的野怪数（打到≤10%可占领）
+        if victory:
+            _wild_note = self._reduce_wild_beasts(state, len(enemies))
+            if _wild_note:
+                total_combat_log.append(_wild_note)
+
         return {
             "victory": victory,
             "player_died": False,
@@ -4976,6 +5245,31 @@ class DeathModeEngine:
             "drops": drops,
             "npc_mercy_pause": bool(state.get("npc_mercy_pause")),
         }
+
+    def _reduce_wild_beasts(self, state: Dict, killed: int) -> str:
+        """个人战斗胜利后扣除当前无主野区的野怪数（清剿机制）。
+        每打死一只野怪扣一只；剩≤总数10%时提示可「占领」。返回补充叙事文本（无则空串）。"""
+        if not killed or killed <= 0:
+            return ""
+        try:
+            from simlife.backend.realm_system import ensure_wild_beasts
+            world_map = state.get("world_map")
+            cur = world_map.get_current_region() if world_map else None
+            if not cur or cur.owner is not None:
+                return ""
+            ensure_wild_beasts(cur)
+            left = int(cur.wild_beasts_left or 0)
+            if left <= 0:
+                return ""
+            cur.wild_beasts_left = max(0, left - killed)
+            total = int(cur.wild_beasts or 1)
+            note = f"🐺 清剿野区：{cur.name}的野怪被击退（剩余 {cur.wild_beasts_left}/{total} 只）"
+            if cur.wild_beasts_left <= max(1, int(total * 0.1)):
+                note += "，野怪已溃散殆尽——到「军事·领地」页点击「占领」，就能在此修建住房/兵营！"
+            return note
+        except Exception as e:
+            print(f"[DeathMode] 清剿扣减失败: {e}")
+            return ""
 
     def _clear_transient_buffs(self, state: Dict):
         """战斗结束后清除参战角色残留的临时buff/debuff/护盾，防止跨战斗永久累积。
@@ -5328,6 +5622,12 @@ class DeathModeEngine:
                 concise_log.append(f"💔 NPC残血暂停 — 共{rounds}回合，等待致命一击")
             else:
                 concise_log.append(f"⚡ 扫荡结束 — 共{rounds}回合")
+
+        # 野区清剿：扫荡全灭野怪 → 扣除当前无主野区的野怪数（打到≤10%可占领）
+        if victory:
+            _wild_note = self._reduce_wild_beasts(state, len(enemies_defeated))
+            if _wild_note:
+                concise_log.append(_wild_note)
 
         return {
             "victory": victory,

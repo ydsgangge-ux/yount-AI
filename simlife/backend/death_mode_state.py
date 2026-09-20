@@ -294,6 +294,22 @@ def create_initial_state(
         "shared_inventory": [],  # 两角色共享的背包（装备穿戴后从此取出）
         # ── 生活技能系统 ──
         "life_state": _life_skill_init(),  # 烹饪/锻造/钓鱼 生活技能状态
+        # ── 家园系统（支持多套房产，每套独立挂在某个区域） ──
+        "homes": [],  # [{region_id, house_level, food, plots, storage, shop}]
+        # ── 领地系统（资源人口/占区/收税/招兵/军团战/经济闭环） ──
+        "realm": {
+            "regions": [],            # 已占领区域 id 列表（只有打下来的地）
+            "resources": {"gold": 0, "food": 0, "wood": 0, "stone": 0, "iron": 0,
+                          "copper": 0, "goods": 0, "population": 0, "population_max": 0},
+            "labor": {"farmers": 0, "wood": 0, "stone": 0, "iron": 0, "copper": 0, "artisans": 0},
+            "barracks_level": 1,      # 兵营等级：解锁兵种+兵力上限
+            "army": [],               # [{job, count, level, general_id}] 兵力池
+            "generals": [],           # 将领（阶段3英雄酒馆招募）
+            "last_settle_day": 1,     # 上次领地结算所在天数
+            "version": 4,             # 领地系统版本：4=经济闭环v2（人口2万/10万+多资源+分工+断粮死人）
+        },
+        # ── 静态势力（不主动扩张，只有边缘摩擦） ──
+        "factions": [],  # [{id, name, regions, hostile}]
         # ── 用户角色（与AI角色并列） ──
         "user_character": user_character,
         # ── 地图与NPC系统 ──
