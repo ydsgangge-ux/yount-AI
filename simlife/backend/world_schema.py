@@ -44,6 +44,8 @@ REGION_SCHEMA = {
     "story_progress": "",    # 区域剧情推进关键描述
     "completed": False,      # 区域核心故事是否已完结（不再产生新区域委托）
     "discoveries": [],       # 区域发现记录
+    # 玩家经营状态快照（程序式写入：家园/领地同步，见 realm_system.sync_settlement_to_regions）
+    "player_settlement": {},  # {owner, claimed, house_level, plot_count, food_stock, barracks_level, army_total, resources_summary}
 }
 
 NPC_SCHEMA = {

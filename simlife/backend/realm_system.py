@@ -1063,4 +1063,140 @@ def get_realm_view(state: Dict, world_map) -> Dict:
         "can_battle_here": bool(cur and cur.owner != "player"),
         "tax_per_day": {"gold": tax_gold, "food": farmers * 4},
         "peasant_cost": PEASANT_COST,
+        "donate_balance": {  # 个人金币余额（捐献金库按钮显示用）
+            "ai": int((state.get("character") or {}).get("gold", 0) or 0),
+            "user": int((state.get("user_character") or {}).get("gold", 0) or 0),
+        },
     }
+
+
+# ── 个人金币捐献金库（冒险收入反哺领地，1:1 单向，无套利风险） ─────────
+
+def donate_gold_to_realm(state: Dict, actor: Dict, amount: int) -> Dict:
+    """把角色个人金币捐献进领地金库（1:1，金库金币只能花在领地上、不可转回个人）。
+    actor: state["character"]（A层/焕灵）或 state["user_character"]（玩家）。
+    返回 {ok, msg, amount}；金额非法或金币不足返回失败。"""
+    if not isinstance(actor, dict):
+        return {"ok": False, "msg": "找不到捐献人。"}
+    try:
+        amount = int(amount)
+    except Exception:
+        amount = 0
+    if amount <= 0:
+        return {"ok": False, "msg": "要捐献多少金币？说「捐献 1000」或「焕灵捐献 2000」即可。"}
+    gold = int(actor.get("gold", 0) or 0)
+    if gold < amount:
+        return {"ok": False, "msg": f"个人金币不足：只有 {gold} 金，想捐 {amount} 金。"}
+    realm = ensure_realm(state)
+    actor["gold"] = gold - amount
+    realm["resources"]["gold"] = int(realm["resources"].get("gold", 0) or 0) + amount
+    return {"ok": True, "amount": amount,
+            "msg": f"捐献成功：个人金币 -{amount} → 领地金库 +{amount}（现 {realm['resources']['gold']} 金）。"
+                   f"金库可用于盖民居、建兵营、升级兵营、招兵。"}
+
+
+# ── 个人金币购买领地资源（粮/木/石/铁/铜，双向补充，加速建设） ─────
+
+# 参考生活商店原材价：粮2/木4/石3/铁10/铜7 金/单位（比个人商店略贵，鼓励生产但紧急可买）
+RESOURCE_BUY_PRICES = {"food": 2, "wood": 4, "stone": 3, "iron": 10, "copper": 7}
+RESOURCE_BUY_NAMES = {"food": "粮", "wood": "木", "stone": "石", "iron": "铁", "copper": "铜"}
+_RES_BUY_ALIAS = {"粮": "food", "食物": "food", "粮食": "food", "木": "wood", "木材": "wood",
+                  "木料": "wood", "石": "stone", "石材": "stone", "石头": "stone",
+                  "铁": "iron", "铁矿": "iron", "铁矿石": "iron", "铜": "copper", "铜矿": "copper",
+                  "铜矿石": "copper", "food": "food", "wood": "wood", "stone": "stone",
+                  "iron": "iron", "copper": "copper"}
+
+
+def _parse_res_key(text: str):
+    """从口令文本里识别要买的资源名，返回内部 key（food/wood/...）或 None。找最长匹配避免「粮」误中「木头」这类。"""
+    if not text:
+        return None
+    best, best_len = None, 0
+    for word, key in _RES_BUY_ALIAS.items():
+        if word in text and len(word) > best_len:
+            best, best_len = key, len(word)
+    return best
+
+
+def buy_resource_to_realm(state: Dict, res_key: str, amount: int) -> Dict:
+    """从领地金库买资源进仓库（先捐献个人金币进金库，再用金库买建材，金库单向消耗）。
+    res_key: food/wood/stone/iron/copper。成功返回 {ok, msg, key, amount, gold_cost}。"""
+    price = RESOURCE_BUY_PRICES.get(res_key)
+    if not price:
+        return {"ok": False, "msg": "可买的资源：粮/木/石/铁/铜。例「买铁 20」「买粮 100」。"}
+    try:
+        amount = int(amount)
+    except Exception:
+        amount = 0
+    if amount <= 0:
+        return {"ok": False, "msg": "要买多少？例「买铁 20」。"}
+    cost = price * amount
+    realm = ensure_realm(state)
+    gold = int(realm["resources"].get("gold", 0) or 0)
+    if gold < cost:
+        return {"ok": False, "msg": f"领地金库金币不足：买 {amount} {RESOURCE_BUY_NAMES[res_key]} 要 {cost} 金，金库只有 {gold} 金。先捐献金币进金库（如「捐献 1000」）。"}
+    realm["resources"]["gold"] = gold - cost
+    realm["resources"][res_key] = int(realm["resources"].get(res_key, 0) or 0) + amount
+    return {"ok": True, "key": res_key, "amount": amount, "gold_cost": cost,
+            "msg": f"购买成功：金库金 -{cost} → 领地 {RESOURCE_BUY_NAMES[res_key]} +{amount}（现 {realm['resources'][res_key]}，金库余 {realm['resources']['gold']} 金）。"}
+
+
+# ── 经营状态同步到区域文件 ────────────────────────────────
+# 玩家家园(homes)/领地(realm)的"大状态"程序式写回区域 json 的 player_settlement 字段，
+# 让经营成果进入世界数据层（读区域信息/LLM 看区域时可见）。
+# 纯数据、无 LLM；由 process_action 每次行动（含世界自转）后调用，玩家不在也持续更新。
+
+def sync_settlement_to_regions(state: Dict, world_map=None) -> None:
+    """把玩家家园/领地经营快照同步到各玩家区域 json 的 player_settlement 字段。
+    只写玩家占区（home 区域 ∪ realm.regions），数量少；失败不阻塞主流程。"""
+    try:
+        world_id = ((state.get("world_setting") or {}).get("world_id")) or ""
+        if not world_id:
+            return
+        from simlife.worlds import world_manager as wm
+
+        homes = state.get("homes", []) or []
+        realm = state.get("realm", {}) or {}
+        res = realm.get("resources", {}) or {}
+
+        # 汇总家园：取最高宅子等级/地块/粮仓（多套房产取代表性数值）
+        house_level = max([int(h.get("house_level", 0) or 0) for h in homes] or [0])
+        plot_count = sum(len(h.get("plots") or []) for h in homes)
+        food_stock = sum(int(h.get("food", 0) or 0) for h in homes)
+
+        # 汇总领地：占区数/资源/兵营/兵力
+        regions = [rid for rid in realm.get("regions", []) or []]
+        barracks_level = int(realm.get("barracks_level", 1) or 1)
+        army_total_n = sum(int(g.get("count", 0) or 0) for g in realm.get("army", []) or [])
+
+        settlement = {
+            "owner": "player",
+            "claimed": True,
+            "house_level": house_level,
+            "plot_count": plot_count,
+            "food_stock": food_stock,
+            "barracks_level": barracks_level,
+            "army_total": army_total_n,
+            "resources_summary": {
+                "gold": int(res.get("gold", 0) or 0),
+                "food": int(res.get("food", 0) or 0),
+                "wood": int(res.get("wood", 0) or 0),
+                "stone": int(res.get("stone", 0) or 0),
+                "population": int(res.get("population", 0) or 0),
+            },
+        }
+
+        # 玩家涉及的区域 id 集合（home 区域 ∪ 领地占区）
+        rids = [h.get("region_id") for h in homes if h.get("region_id")]
+        rids += [rid for rid in regions if rid]
+        for rid in dict.fromkeys(rids):
+            try:
+                region = wm.load_region(world_id, rid)
+                if not region:
+                    continue
+                region["player_settlement"] = settlement
+                wm.save_region(world_id, region)
+            except Exception:
+                continue
+    except Exception as _sync_e:
+        print(f"[Realm] 经营状态同步区域文件异常: {_sync_e}")

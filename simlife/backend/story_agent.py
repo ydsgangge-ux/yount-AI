@@ -389,6 +389,56 @@ class StoryAgent:
 
         return text
 
+    def _build_settlement_context(self, state: Dict) -> str:
+        """构建经营概况上下文（程序式：家园/领地数据直接拼字符串，不经过LLM生成）。
+        让 LLM 承接经营线（收成/税收/士兵/兵营升级），避免剧情与家园军事脱节。
+        玩家/角色去其他区域探索时，这些数据照常由 settle_realm_by_day 惰性结算更新，
+        每次 generate_scene 都重新读取，保证永远是最新快照。"""
+        try:
+            homes = state.get("homes", []) or []
+            realm = state.get("realm", {}) or {}
+            res = realm.get("resources", {}) or {}
+            owned = realm.get("regions", []) or []
+
+            # 家园：宅子等级/粮仓/田地
+            house_lines = []
+            for h in homes:
+                if not isinstance(h, dict):
+                    continue
+                lv = int(h.get("house_level", 1) or 1)
+                food = int(h.get("food", 0) or 0)
+                plots = h.get("plots") or []
+                planted = sum(1 for p in plots if isinstance(p, dict) and p.get("crop"))
+                plot_str = f"田{len(plots)}块" + (f"(已种{planted})" if planted else "")
+                house_lines.append(f"宅子Lv{lv}（粮仓{food}粮、{plot_str}）")
+
+            # 领地：块数/兵营/军队/资源
+            realm_parts = []
+            if owned:
+                realm_parts.append(f"领地{len(owned)}块")
+            blv = int(realm.get("barracks_level", 1) or 1)
+            if blv > 1:
+                realm_parts.append(f"兵营Lv{blv}")
+            army_total_n = sum(int(g.get("count", 0) or 0) for g in realm.get("army", []) or [])
+            if army_total_n > 0:
+                realm_parts.append(f"兵{army_total_n}名")
+            res_parts = []
+            for k, label in (("gold", "金"), ("food", "粮"), ("wood", "木"), ("stone", "石"), ("population", "人口")):
+                v = int(res.get(k, 0) or 0)
+                if v > 0:
+                    res_parts.append(f"{label}{v}")
+            if res_parts:
+                realm_parts.append("、".join(res_parts))
+
+            parts = house_lines
+            if realm_parts:
+                parts.append("；".join(realm_parts))
+            if not parts:
+                return ""
+            return "\n【📦经营概况】" + "；".join(parts)
+        except Exception:
+            return ""
+
     def generate_scene(self, state: Dict, map_context: str = "") -> Dict:
         """
         生成新场景：场景描述 + 2-4个选项。
@@ -399,6 +449,7 @@ class StoryAgent:
         world_ctx = self._build_world_context(state)
         char_ctx = self._build_character_context(state)
         story_ctx = self._build_story_context(state)
+        settlement_ctx = self._build_settlement_context(state)
         chapter = state.get("story", {}).get("current_chapter", 1)
         day = state.get("play_time_days", 1)
 
@@ -450,6 +501,27 @@ class StoryAgent:
         except Exception:
             pass
 
+        # ── 野区清剿状态约束（叙事中的怪物数量与清剿进度一致，避免「巢穴只有3只怪」这类矛盾）──
+        wild_clearing_hint = ""
+        try:
+            wm_data = state.get("world_map", {})
+            wm_regions = wm_data.get("regions", {})
+            cur_region_id = wm_data.get("current_region_id", "")
+            if cur_region_id and cur_region_id in wm_regions:
+                rdata = wm_regions[cur_region_id]
+                if rdata.get("owner") is None:
+                    _total = int(rdata.get("wild_beasts") or 0)
+                    _left = int(rdata.get("wild_beasts_left") if rdata.get("wild_beasts_left") is not None else _total)
+                    if _total > 0:
+                        _act = "活跃" if _left > _total * 0.5 else ("渐弱" if _left > _total * 0.1 else "濒临溃散")
+                        wild_clearing_hint = (
+                            f"\n【野区清剿】当前区域『{rdata.get('name', '')}』是无主野区，野怪还剩 {_left}/{_total} 只（{_act}）。"
+                            f"场景中的野怪数量应与剩余规模匹配：剩得多时成群结队（一次撞见数只至十余只），"
+                            f"快清完时零零散散，剩≤10%时会出现一只兽王头目。"
+                            f"若已清剿殆尽，应提示玩家可去「军事·领地」页占领此地修建住房/兵营。\n")
+        except Exception:
+            pass
+
         prompt = f"""你是死亡模式人生模拟器的叙事Agent。请为角色生成下一段场景。
 
 【世界观】
@@ -457,6 +529,8 @@ class StoryAgent:
 
 【角色状态】
 {char_ctx}
+
+{settlement_ctx}
 
 【故事背景】（最近行动记录）
 {story_ctx}
@@ -472,6 +546,8 @@ class StoryAgent:
 {ending_region_hint}
 
 {region_completed_hint}
+
+{wild_clearing_hint}
 
 【设计原则】
 1. 场景必须有明确的地点名称，地点要在世界观范围内，不能随意跳跃
@@ -489,6 +565,7 @@ class StoryAgent:
 12. 如果地图信息中有怪物，场景中可以包含战斗或躲避的选项
 13. 如果地图信息中有BOSS，高风险选项可以触发BOSS战
 14. 【剧情终点约束】每个区域和剧情线都应有自然终点。如果区域已完成或主线线索已明朗，场景不应生成新的分支冲突或任务，而应让故事自然收尾并引导角色前往最终方向。不要为了延续而无限生成新内容。
+15. 【经营承接·📦经营概况】若【📦经营概况】显示有宅子/领地/兵营/军队，场景应自然承接经营线：收成、税收、士兵、兵营升级等可作为剧情素材或支线诱因（如路过自家领地、收到领地信使的汇报、粮仓见底引发的烦恼），绝不得否认或无视家园/领地的存在；若【📦经营概况】为空（暂无家园/领地），则忽略本条。
 
 返回JSON格式：
 {{

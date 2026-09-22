@@ -2884,6 +2884,13 @@ def api_death_mode_realm_action(data: dict):
         r = RS.battle_region(state, engine.world_map)
     elif op == "claim":
         r = RS.claim_region(state, engine.world_map)
+    elif op == "donate":
+        # 捐献金库：个人金币 1:1 进金库（actor: "user"玩家默认 / "ai"焕灵）
+        actor = state["user_character"] if data.get("actor", "user") != "ai" else state["character"]
+        r = RS.donate_gold_to_realm(state, actor, data.get("amount", 0))
+    elif op == "buy_resource":
+        # 购买领地资源：用领地金库金币买粮/木/石/铁/铜进仓库（先捐金库再用金库买）
+        r = RS.buy_resource_to_realm(state, data.get("res", "food"), data.get("amount", 0))
     else:
         return {"error": "bad_op", "message": f"未知操作：{op}"}
 

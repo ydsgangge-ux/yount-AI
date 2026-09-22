@@ -1044,7 +1044,8 @@ class DeathModeEngine:
     def _handle_realm_action(self, state: Dict, action: str) -> Optional[Dict]:
         from simlife.backend.realm_system import (
             ensure_realm, settle_realm_by_day, collect_tax, recruit_units, recruit_peasants,
-            upgrade_barracks, battle_region, claim_region, JOB_NAMES,
+            upgrade_barracks, battle_region, claim_region, donate_gold_to_realm,
+            buy_resource_to_realm, RESOURCE_BUY_NAMES, RESOURCE_BUY_PRICES, JOB_NAMES,
         )
         a = (action or "").strip()
         if not a or state.get("in_combat"):
@@ -1069,6 +1070,44 @@ class DeathModeEngine:
         if any(k in a for k in ("收税", "征税", "查税", "盘点税收")):
             r = collect_tax(state, self.world_map)
             return self._realm_result(state, a, r["msg"], record=True)
+        # ── 捐献金库（个人金币 1:1 进金库，加速领地发展）──
+        # 角色区分：「焕灵/AI/她捐」→ A层；「我捐」或默认 → 玩家；默认玩家不足时提示焕灵余额
+        if any(k in a for k in ("捐献", "捐赠", "捐钱", "捐款", "注资", "充金库", "上缴", "资助领地", "给金库")):
+            import re as _re
+            _m = _re.search(r"(\d+)", a)
+            if not _m:
+                view = self._realm_view_safe()
+                _db = view.get("donate_balance", {})
+                return self._realm_result(state, a,
+                                          f"要捐多少金币？说「捐献 1000」（你掏钱）或「焕灵捐献 2000」即可。"
+                                          f"你的金币 {_db.get('user', 0)}，焕灵金币 {_db.get('ai', 0)}，金库 {view.get('resources', {}).get('gold', 0)} 金。",
+                                          record=False)
+            amount = max(1, min(100000, int(_m.group(1))))
+            _ai_donor = any(k in a for k in ("焕灵", "AI", "她", "她捐", "艾拉"))
+            _actor = state["character"] if _ai_donor else state["user_character"]
+            r = donate_gold_to_realm(state, _actor, amount)
+            if not r["ok"] and not _ai_donor:
+                # 玩家钱不够时，顺带提示焕灵余额（大多数战斗收入在焕灵身上）
+                _ai_gold = int(state.get("character", {}).get("gold", 0) or 0)
+                if _ai_gold > 0:
+                    r["msg"] += f" 焕灵有 {_ai_gold} 金，可喊「焕灵捐献 {amount}」。"
+            return self._realm_result(state, a, r["msg"], record=r["ok"])
+        # ── 购买领地资源（个人金币买粮/木/石/铁/铜进仓库，与捐献互补）──
+        # 触发词：以"买/购"开头或含资源名组合；兜底：只认"买+资源名"，避免抢占日常"买装备/买补给"
+        if a.startswith(("买", "购", "采购")) or any(k in a for k in ("买粮", "买木", "买石", "买铁", "买铜",
+                                                                      "购粮", "购木", "购石", "购铁", "购铜",
+                                                                      "购买资源", "购置")):
+            import re as _re
+            _key = __import__("simlife.backend.realm_system", fromlist=["_parse_res_key"])._parse_res_key(a)
+            if not _key:
+                _prices = "、".join(f"{RESOURCE_BUY_NAMES[k]} {v}金" for k, v in RESOURCE_BUY_PRICES.items())
+                return self._realm_result(state, a, f"可购买的领地资源：{_prices}。例「买铁 20」「买粮 100」。（用领地金库金币买）", record=False)
+            _m = _re.search(r"(\d+)", a)
+            if not _m:
+                return self._realm_result(state, a, f"买多少{RESOURCE_BUY_NAMES[_key]}？例「买{RESOURCE_BUY_NAMES[_key]} 50」。", record=False)
+            amount = max(1, min(100000, int(_m.group(1))))
+            r = buy_resource_to_realm(state, _key, amount)
+            return self._realm_result(state, a, r["msg"], record=r["ok"])
         # ── 升级兵营 ──
         if any(k in a for k in ("升级兵营", "扩建兵营", "兵营升级")):
             r = upgrade_barracks(state, state["character"])
@@ -1611,7 +1650,18 @@ class DeathModeEngine:
                 result["enemies"] = [e for e in enemies if e.get("hp", 0) > 0]
 
             self._log_sweep_action(action, result)
-            self._save()
+            # 扫荡胜利写进故事历史（剧情眼），避免焕灵对刚打完的仗"失忆"脱节
+            if sweep_result.get("victory") and not result.get("player_died"):
+                _defeated = sweep_result.get("enemies_defeated", []) or [e.get("name", "所有敌人") for e in enemies]
+                _combat_hist = {
+                    "victory": True,
+                    "enemies_defeated": _defeated,
+                    "combat_summary": f"扫荡肃清：{'、'.join(_defeated)}已全部击败并死亡",
+                }
+                self._record_history_and_save(state, action, result.get("narrative", ""),
+                                              "combat_success", _combat_hist, result)
+            else:
+                self._save()
             return result
 
         # ── 非战斗状态下的扫荡：直接生成敌人并快速结算 ──
@@ -1621,7 +1671,19 @@ class DeathModeEngine:
             risk_level = "low"  # 扫荡默认生成低风险小怪
             # 优先用叙事中提到的敌人（spotted_enemies），否则随机生成
             state["_current_action"] = action  # 临时存储，供敌人生成时判断坏人路线
-            enemies_list = self._generate_enemies_with_spotted(state, risk_level)
+
+            # 连续扫荡口令：「扫荡N只」（≤20），分N场连打，全部打完才结算经验/金币（中途死亡前功尽弃）
+            _chain_n = self._parse_chain_sweep_count(action)
+            if _chain_n:
+                chain_result = self._run_chain_sweep(state, _chain_n, action, sender)
+                state.pop("_current_action", None)
+                self._save()
+                return chain_result
+
+            # 野区兽群：无主野区主动清剿 → 一场来一群（规模随剩余野怪数缩水）
+            _is_wild, _t, _l, _ = self._wild_region_ctx(state)
+            _wild_count = self._wild_pack_size(state) if (_is_wild and _l > 0) else 0
+            enemies_list = self._generate_enemies_with_spotted(state, risk_level, wild_count=_wild_count)
             state.pop("_current_action", None)
             state["enemies"] = enemies_list
             state["in_combat"] = True
@@ -2975,6 +3037,13 @@ class DeathModeEngine:
         except Exception as _realm_e:
             print(f"[DeathMode] 领地结算异常: {_realm_e}")
 
+        # 经营状态同步到区域文件：家园/领地大状态写回 player_settlement（程序式，玩家不在也更新）
+        try:
+            from simlife.backend.realm_system import sync_settlement_to_regions
+            sync_settlement_to_regions(state, self.world_map)
+        except Exception as _sync_e:
+            print(f"[DeathMode] 经营状态同步异常: {_sync_e}")
+
         # 系列结局弧结算：已触发的系列结局 → 刷新区域剧情（如"村子已毁"）+ 取消该系列进行中指引
         try:
             _settlements = WorldSimulation.collect_series_settlements(state)
@@ -3877,7 +3946,7 @@ class DeathModeEngine:
                 return n
         return 1
 
-    def _generate_enemies_with_spotted(self, state: Dict, risk_level: str) -> list:
+    def _generate_enemies_with_spotted(self, state: Dict, risk_level: str, wild_count: int = 0) -> list:
         """生成敌人：优先用叙事中提到的敌人（spotted_enemies），否则随机生成。
         spotted_enemies 格式: [{"name": "Elemental Slime", "count": 3}, ...]
         """
@@ -3989,18 +4058,182 @@ class DeathModeEngine:
                 state["spotted_enemies"] = []
                 return enemies
         # 没有 spotted → 走原逻辑
-        return self._generate_enemies(state, risk_level)
+        return self._generate_enemies(state, risk_level, wild_count=wild_count)
 
-    def _generate_enemies(self, state: Dict, risk_level: str) -> list:
+    @staticmethod
+    def _scale_enemy(enemy: dict, factor: float) -> None:
+        """按倍率放大敌人战斗数值（变种/精英/兽王用）"""
+        enemy["hp"] = max(1, int(enemy.get("hp", 50) * factor))
+        enemy["max_hp"] = enemy["hp"]
+        enemy["attack_power"] = max(1, int(enemy.get("attack_power", 10) * factor))
+        enemy["defense_power"] = max(0, int(enemy.get("defense_power", 5) * factor))
+        enemy["exp_reward"] = max(1, int(enemy.get("exp_reward", 10) * factor))
+        enemy["gold_reward"] = max(1, int(enemy.get("gold_reward", 5) * factor))
+
+    def _wild_region_ctx(self, state: Dict):
+        """当前区域是否为无主野区，返回 (is_wild, total, left, name)。
+        对象形态（self.world_map）优先，dict 兜底。"""
+        try:
+            from simlife.backend.realm_system import ensure_wild_beasts
+            wm = getattr(self, "world_map", None) or state.get("world_map")
+            if not wm:
+                return (False, 0, 0, "")
+            if hasattr(wm, "get_current_region"):        # WorldMap 对象
+                cur = wm.get_current_region()
+                if not cur:
+                    return (False, 0, 0, "")
+                if cur.owner is not None:
+                    return (False, 0, 0, cur.name)
+                ensure_wild_beasts(cur)
+                return (True, int(cur.wild_beasts or 0), int(cur.wild_beasts_left or 0), cur.name)
+            cur = (wm.get("regions") or {}).get(wm.get("current_region_id"))
+            if not cur:
+                return (False, 0, 0, "")
+            if cur.get("owner") is not None:
+                return (False, 0, 0, cur.get("name", ""))
+            total = int(cur.get("wild_beasts") or 0)
+            if total <= 0:
+                total = 40 + int(cur.get("danger_level") or 1) * 30
+                cur["wild_beasts"] = total
+            left = int(cur.get("wild_beasts_left") if cur.get("wild_beasts_left") is not None else total)
+            return (True, total, left, cur.get("name", ""))
+        except Exception:
+            return (False, 0, 0, "")
+
+    def _wild_pack_size(self, state: Dict) -> int:
+        """野区兽群规模：按剩余野怪数缩水——剩得多来得多，快清完收尾 2-3 只。"""
+        _, _total, _left, _ = self._wild_region_ctx(state)
+        if _left <= 0:
+            return 1
+        if _left <= 20:
+            return random.randint(2, 3)
+        return max(5, min(12, _left // 8 + random.randint(0, 3)))
+
+    def _parse_chain_sweep_count(self, action: str) -> int:
+        """解析「扫荡N只」连续扫荡口令（上限20只，返回0表示不是连续扫荡）。"""
+        import re
+        m = re.search(r"(?:扫荡|连扫|连续扫荡|横扫)\s*(\d{1,3})\s*(?:只|个)", action)
+        if not m:
+            return 0
+        return min(20, max(1, int(m.group(1))))
+
+    def _run_chain_sweep(self, state: Dict, count: int, action: str, sender: str) -> Dict:
+        """连续扫荡N只：分N场快速战斗，全部打完才统一结算经验/金币/掉落。
+        中途死亡 → 前面场次收益全部作废（高风险高回报）。"""
+        char = state["character"]
+        result = {"narrative": "", "combat_result": {}, "leveled_up": False, "new_skills": [],
+                  "character_died": False, "death_description": None, "exp_gained": 0,
+                  "gold_gained": 0, "is_sweep": True, "is_chain_sweep": True, "sweep_rounds": 0}
+        total_exp, total_gold, kill_count, rounds_total = 0, 0, 0, 0
+        total_drops, total_defeated, all_logs, all_narratives = [], [], [], []
+        try:
+            for i in range(count):
+                # 每场 1 只（连续狩猎的节奏），野区清剿每场照常扣野怪
+                enemies_list = self._generate_enemies_with_spotted(state, "low", wild_count=1)
+                state["enemies"] = enemies_list
+                state["in_combat"] = True
+                sweep = self._quick_combat(state, enemies_list,
+                                           action_text=f"{action}（第{i + 1}场）", sender=sender)
+                rounds_total += sweep.get("rounds", 0)
+                all_logs.extend(sweep.get("combat_log", []))
+                if sweep.get("player_died"):
+                    # 中途死亡：前面的收益作废
+                    state["enemies"] = []
+                    state["in_combat"] = False
+                    who = "user" if sweep.get("user_died") else "ai"
+                    result.update({
+                        "character_died": True, "death_pending": True, "death_who": who,
+                        "last_words": state.get("last_words", ""),
+                        "death_description": self._handle_death(state,
+                                                                sweep.get("death_cause", "连续扫荡中阵亡"),
+                                                                who_died=who),
+                        "narrative": f"连续扫荡第{i + 1}场时倒下了——此前消灭的猎物收益也随之一并消散。",
+                        "combat_result": sweep, "sweep_rounds": rounds_total,
+                    })
+                    self._save()
+                    return result
+                if not sweep.get("victory"):
+                    # 没死但中途退出（MP耗尽/伤害过低）→ 结算已完成的部分
+                    all_narratives.append(sweep.get("narrative", ""))
+                    break
+                total_exp += sweep.get("exp_reward", 0)
+                total_gold += sweep.get("gold_reward", 0)
+                total_drops.extend(sweep.get("drops", []))
+                total_defeated.extend(sweep.get("enemies_defeated", []))
+                kill_count += len(enemies_list)
+                all_narratives.append(sweep.get("narrative", ""))
+
+            # 全部完成（或中途退出）→ 统一结算
+            char["gold"] += total_gold
+            state["kill_count"] = state.get("kill_count", 0) + kill_count
+            result["exp_gained"] = total_exp
+            result["gold_gained"] = total_gold
+            result["sweep_rounds"] = rounds_total
+            result["combat_result"] = {"victory": True, "enemies_defeated": total_defeated,
+                                       "combat_log": all_logs[-10:], "drops": total_drops,
+                                       "rounds": rounds_total, "exp_reward": total_exp,
+                                       "gold_reward": total_gold}
+            _done = len(total_defeated)
+            _gain = f"收获{total_exp}经验、{total_gold}金币。"
+            result["narrative"] = (all_narratives[0][:100] + f"… 连续扫荡{count}场，肃清{_done}只猎物，{_gain}"
+                                   if all_narratives else
+                                   f"连续扫荡{count}场，肃清{_done}只猎物，{_gain}")
+
+            # 任务击杀进度 + 升级（AI与用户同享）
+            try:
+                if total_defeated:
+                    QuestSystem.record_progress(state, "kill", enemy_names=total_defeated)
+            except Exception:
+                pass
+            char["world_type"] = state.get("world_type", "fantasy")
+            growth = GrowthSystem.gain_exp(char, total_exp, state.get("growth_mode", "normal"))
+            if growth["leveled_up"]:
+                result["leveled_up"] = True
+                result["new_level"] = growth["new_level"]
+                result["new_skills"] = growth.get("new_skills", [])
+            user_char = state.get("user_character", {})
+            if user_char and user_char.get("class_name"):
+                user_char["world_type"] = state.get("world_type", "fantasy")
+                u_growth = GrowthSystem.gain_exp(user_char, total_exp, state.get("growth_mode", "normal"))
+                if u_growth["leveled_up"]:
+                    result["user_leveled_up"] = True
+                    result["user_new_skills"] = u_growth.get("new_skills", [])
+            state["in_combat"] = False
+            state["enemies"] = []
+            state["spotted_enemies"] = []
+            result["in_combat"] = False
+            self._record_defeated(state, [{"name": n} for n in total_defeated])
+            # 连续扫荡胜利写进故事历史（剧情眼），避免焕灵脱节
+            if total_defeated:
+                _combat_hist = {
+                    "victory": True,
+                    "enemies_defeated": total_defeated,
+                    "combat_summary": f"连续扫荡{count}场，肃清{'、'.join(total_defeated)}已全部击败并死亡",
+                }
+                self._record_history_and_save(state, action, result.get("narrative", ""),
+                                              "combat_success", _combat_hist, result)
+            else:
+                self._save()
+            return result
+        except Exception as e:
+            print(f"[DeathMode] 连续扫荡异常: {e}")
+            return result
+
+    def _generate_enemies(self, state: Dict, risk_level: str, wild_count: int = 0) -> list:
         """生成敌人列表（支持一群怪，优先使用地图区域的怪物）
         优先从区域文件读取 monsters 完整战斗数据，回退到内存 world_map
+        wild_count: 野区清剿模式——>0时按此数量生成一整群（兽群），并应用变种/精英/头目，
+                    否则按 risk_level 决定数量（普通遭遇）
         """
         char = state["character"]
         char_level = char["level"]
         world_setting = state.get("world_setting", {})
 
         # 根据风险等级决定敌人数量和类型
-        if risk_level == "low":
+        if wild_count > 0:
+            count = wild_count
+            enemy_type = "normal"
+        elif risk_level == "low":
             count = 1
             enemy_type = "normal"
         elif risk_level == "medium":
@@ -4062,6 +4295,11 @@ class DeathModeEngine:
         except Exception:
             pass
 
+        # ── 野区清剿上下文：无主野区 + 剩余≤10% → 最后一批带兽王头目 ──
+        _is_wild, _wild_total, _wild_left, _region_name = self._wild_region_ctx(state)
+        _need_head = bool(_is_wild and wild_count > 0 and _wild_left > 0
+                          and _wild_left <= max(1, int(_wild_total * 0.1)))
+
         enemies = []
         for i in range(count):
             # 低风险区域出低等级怪（玩家可以刷级）
@@ -4111,10 +4349,30 @@ class DeathModeEngine:
                 # 只有名字，回退到旧逻辑
                 enemy["name"] = random.choice(region_monster_names)
 
+            # 野区清剿：兽群里带变种/精英（个体差异，打起来不单调）
+            if wild_count > 0:
+                _roll = random.random()
+                if _roll < 0.10:      # 精英（约10%）：更强、掉落更肥
+                    self._scale_enemy(enemy, 1.8)
+                    enemy["name"] = "精英" + enemy["name"]
+                    enemy["gold_reward"] = int(enemy.get("gold_reward", 5) * 2)
+                elif _roll < 0.30:    # 变种（约20%）：同类型但数值略高
+                    self._scale_enemy(enemy, 1.3)
+                    enemy["name"] = enemy["name"] + "·变种"
+
             # 多个敌人时编号（序号从区域文件 encounter_seq 继续，往后排）
             if count > 1:
                 enemy["name"] = f"{enemy['name']}{_seq_start + i + 1}"
             enemies.append(enemy)
+
+        # 野区头目：剩余≤10%时，最后一批带一只兽王（清剿高潮，比普通怪强一截）
+        if _need_head:
+            head = CombatSystem.generate_enemy(max(1, char_level + random.randint(1, 2)), world_setting, "elite")
+            head["name"] = f"{_region_name}·兽王"
+            self._scale_enemy(head, 2.8)
+            head["gold_reward"] = int(head.get("gold_reward", 10) * 3)
+            head["behavior"] = f"{_region_name}的兽群首领，统御着这片野区最后的残党，异常狂暴。"
+            enemies.append(head)
 
         # 序号往后排：把本次消耗的序号写回区域文件（持久化，下次从这接着排）
         if count > 1 and world_id and cur_region_name:
@@ -4521,12 +4779,13 @@ class DeathModeEngine:
 
     def _combat_round(self, state: Dict, enemies: list, ai_alone: bool = False,
                       action_text: str = "", sender: str = "user",
-                      cmd_override: dict = None) -> Dict:
+                      cmd_override: dict = None, wild_kill: bool = True) -> Dict:
         """执行一回合战斗，解析用户行动口令驱动战斗策略
         action_text: 用户输入的行动文本，用于解析战斗策略
         ai_alone: 用户已逃跑，AI角色独自面对所有敌人
         sender: "user"或"ai"，谁发的行动
         cmd_override: 若提供，则跳过口令解析直接使用此战斗策略
+        wild_kill: 胜利时是否结算野区清剿扣数（扫荡内部调用传False，由外层_quick_combat统一扣，防双扣）
         """
         from simlife.backend.combat_system import TacticalSystem
         from simlife.backend.skill_system import SkillSystem
@@ -5233,7 +5492,8 @@ class DeathModeEngine:
         self._clear_transient_buffs(state)
 
         # 野区清剿：个人战斗全灭敌人 → 扣除当前无主野区的野怪数（打到≤10%可占领）
-        if victory:
+        # 扫荡内部调用（wild_kill=False）不在这一层扣，由 _quick_combat 按总击杀统一扣，防双扣
+        if victory and wild_kill:
             _wild_note = self._reduce_wild_beasts(state, len(enemies))
             if _wild_note:
                 total_combat_log.append(_wild_note)
@@ -5248,23 +5508,46 @@ class DeathModeEngine:
 
     def _reduce_wild_beasts(self, state: Dict, killed: int) -> str:
         """个人战斗胜利后扣除当前无主野区的野怪数（清剿机制）。
-        每打死一只野怪扣一只；剩≤总数10%时提示可「占领」。返回补充叙事文本（无则空串）。"""
+        每打死一只野怪扣一只；剩≤总数10%时提示可「占领」。返回补充叙事文本（无则空串）。
+        注意：WorldMap 对象在 self.world_map，state["world_map"] 是序列化 dict（保存时才同步），
+        扣减必须改对象（保存会 to_dict 覆盖），否则扣了白扣。"""
         if not killed or killed <= 0:
             return ""
         try:
             from simlife.backend.realm_system import ensure_wild_beasts
-            world_map = state.get("world_map")
-            cur = world_map.get_current_region() if world_map else None
-            if not cur or cur.owner is not None:
+            wm = getattr(self, "world_map", None) or state.get("world_map")
+            if wm is None:
                 return ""
-            ensure_wild_beasts(cur)
-            left = int(cur.wild_beasts_left or 0)
-            if left <= 0:
-                return ""
-            cur.wild_beasts_left = max(0, left - killed)
-            total = int(cur.wild_beasts or 1)
-            note = f"🐺 清剿野区：{cur.name}的野怪被击退（剩余 {cur.wild_beasts_left}/{total} 只）"
-            if cur.wild_beasts_left <= max(1, int(total * 0.1)):
+            if hasattr(wm, "get_current_region"):          # WorldMap 对象（运行时形态）
+                cur = wm.get_current_region()
+                if not cur:
+                    return ""
+                if cur.owner is not None:
+                    return ""
+                ensure_wild_beasts(cur)
+                left = int(cur.wild_beasts_left or 0)
+                if left <= 0:
+                    return ""
+                cur.wild_beasts_left = max(0, left - killed)
+                total = int(cur.wild_beasts or 1)
+                cur_name = cur.name
+                left_now = cur.wild_beasts_left
+            else:                                          # dict 形态（极端兜底）
+                cur = (wm.get("regions") or {}).get(wm.get("current_region_id"))
+                if not cur or cur.get("owner") is not None:
+                    return ""
+                total = int(cur.get("wild_beasts") or 0)
+                if total <= 0:
+                    total = 40 + int(cur.get("danger_level") or 1) * 30
+                    cur["wild_beasts"] = total
+                left = int(cur.get("wild_beasts_left") if cur.get("wild_beasts_left") is not None else total)
+                if left <= 0:
+                    return ""
+                cur["wild_beasts_left"] = max(0, left - killed)
+                cur_name = cur.get("name", "此地")
+                left_now = cur["wild_beasts_left"]
+            note = f"🐺 清剿野区：{cur_name}的野怪被击退（剩余 {left_now}/{total} 只）"
+            if left_now <= max(1, int(total * 0.1)):
                 note += "，野怪已溃散殆尽——到「军事·领地」页点击「占领」，就能在此修建住房/兵营！"
             return note
         except Exception as e:
@@ -5482,7 +5765,8 @@ class DeathModeEngine:
             combat_result = self._combat_round(
                 state, alive_enemies,
                 action_text=sweep_action, sender=sender,
-                cmd_override=cmd_override if cmd_override else None
+                cmd_override=cmd_override if cmd_override else None,
+                wild_kill=False   # 扫荡由 _quick_combat 胜利后统一扣总击杀，防双扣
             )
 
             # 检查战斗结果

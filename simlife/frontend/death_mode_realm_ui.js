@@ -10,6 +10,7 @@ const RealmUI = {
   _overlay: null,
   _toastTimer: null,
   _recruitCount: {},        // job -> 招募数量
+  _donateActor: 'ai',
 
   async open() {
     document.getElementById('dm-realm-btn')?.setAttribute('disabled', 'true');
@@ -119,6 +120,42 @@ const RealmUI = {
     this._switchTab(this._curTab);
   },
 
+  // ── 捐献金库：个人金币 1:1 进金库（二次确认）──
+  async _donate(actor) {
+    this._donateActor = actor;
+    const inp = document.getElementById('dm-donate-amount');
+    const amount = parseInt((inp && inp.value) || '0', 10);
+    if (!amount || amount <= 0) { this._toast('先输入要捐献的金币数量'); return; }
+    const who = actor === 'ai' ? '焕灵' : '你';
+    const bal = actor === 'ai' ? (this._data.donate_balance || {}).ai : (this._data.donate_balance || {}).user;
+    if ((bal ?? 0) < amount) {
+      this._toast(`${who}只有 ${bal ?? 0} 金，不够捐 ${amount}。`);
+      return;
+    }
+    if (!confirm(`确认 ${who} 捐献 ${amount} 金币进领地金库？（1:1，金库不可取回）`)) return;
+    await this._act('donate', { amount, actor });
+    if (inp) inp.value = '';
+  },
+
+  // ── 购买领地资源：用领地金库币买粮/木/石/铁/铜（二次确认）──
+  async _buy(res) {
+    const inp = document.getElementById('dm-buy-amount');
+    const amount = parseInt((inp && inp.value) || '0', 10);
+    if (!amount || amount <= 0) { this._toast('先输入要购买的数量'); return; }
+    const resd = this._data.resources || {};
+    const treasury = resd.gold ?? 0;
+    const prices = { food: 2, wood: 4, stone: 3, iron: 10, copper: 7 };
+    const label = ({ food: '粮', wood: '木', stone: '石', iron: '铁', copper: '铜' })[res] || res;
+    const cost = amount * (prices[res] || 1);
+    if (treasury < cost) {
+      this._toast(`领地金库只有 ${treasury} 金，买 ${amount} ${label} 需 ${cost} 金。先捐献金币进金库（如「捐献 1000」）。`);
+      return;
+    }
+    if (!confirm(`确认用领地金库 ${treasury} 金中的 ${cost} 金，购买 ${amount} ${label}？金库花钱不可取回。`)) return;
+    await this._act('buy_resource', { res, amount });
+    if (inp) inp.value = '';
+  },
+
   // ── 领地 Tab ──────────────────────────────────────
   _renderRealm(main) {
     const d = this._data;
@@ -150,6 +187,35 @@ const RealmUI = {
         <div style="font-size:11px;color:#484f58;margin-top:4px;">粮不够会死人、饷发不出会逃兵。农民产粮、工匠加工卖钱——养得活人多，才养得起兵。</div>
       </div>`;
 
+    // 捐献金库：个人金币 1:1 进金库（冒险收入反哺领地，不用干等税收）
+    const db = d.donate_balance || {};
+    html += `
+      <div style="background:#161b22;border:1px solid #d29922;border-radius:10px;padding:12px;margin-bottom:14px;">
+        <div style="font-size:12px;color:#c9d1d9;">💰 捐献金库 <span style="color:#8b949e;font-size:11px;">（个人金币 1:1 进金库，金库只能花在领地上）</span></div>
+        <div style="display:flex;gap:8px;align-items:center;margin-top:8px;">
+          <input id="dm-donate-amount" type="number" min="1" step="100" value="1000" style="flex:1;padding:7px 10px;background:#0d1117;border:1px solid #30363d;border-radius:6px;color:#c9d1d9;font-size:12px;">
+          <button onclick="RealmUI._donate('user')" style="padding:7px 12px;background:${this._donateActor==='user'?'#3d2a1a':'#1a3a1a'};border:1px solid ${this._donateActor==='user'?'#f0883e':'#3fb950'};border-radius:6px;color:${this._donateActor==='user'?'#f0883e':'#3fb950'};cursor:pointer;font-size:12px;">我捐（${db.user ?? 0} 金）</button>
+          <button onclick="RealmUI._donate('ai')" style="padding:7px 12px;background:${this._donateActor==='ai'?'#3d2a1a':'#1a3a1a'};border:1px solid ${this._donateActor==='ai'?'#f0883e':'#3fb950'};border-radius:6px;color:${this._donateActor==='ai'?'#f0883e':'#3fb950'};cursor:pointer;font-size:12px;">焕灵捐（${db.ai ?? 0} 金）</button>
+        </div>
+        <div style="font-size:11px;color:#484f58;margin-top:4px;">也能直接喊「捐献 1000」「焕灵捐献 2000」。金库用于盖民居、建兵营、升级兵营、招兵。</div>
+      </div>`;
+
+    // 购买资源：用领地金库币买粮/木/石/铁/铜（先捐献金币进金库，再用金库买建材）
+    const prices = { food: 2, wood: 4, stone: 3, iron: 10, copper: 7 };
+    const lbl = { food: '粮', wood: '木', stone: '石', iron: '铁', copper: '铜' };
+    const treasury = res.gold ?? 0;
+    html += `
+      <div style="background:#161b22;border:1px solid #3fb950;border-radius:10px;padding:12px;margin-bottom:14px;">
+        <div style="font-size:12px;color:#c9d1d9;">📦 购买领地资源 <span style="color:#8b949e;font-size:11px;">（用领地金库的金币买建材，金库由捐献/税收积累）</span></div>
+        <div style="font-size:11px;color:#8b949e;margin-top:4px;">💰 金库余额 <b style="color:#3fb950;">${treasury} 金</b>，1 单位≈最多按余额精打细算</div>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:8px;">
+          <input id="dm-buy-amount" type="number" min="1" step="10" value="50" style="width:90px;padding:7px 10px;background:#0d1117;border:1px solid #30363d;border-radius:6px;color:#c9d1d9;font-size:12px;">
+          ${Object.keys(prices).map(k => `<button onclick="RealmUI._buy('${k}')" style="padding:7px 10px;background:#1a3a1a;border:1px solid #3fb950;border-radius:6px;color:#3fb950;cursor:pointer;font-size:12px;">买${lbl[k]}（${prices[k]}金）</button>`).join('')}
+        </div>
+        <div style="font-size:11px;color:#484f58;margin-top:4px;">先用「捐献 1000」把个人金币存进金库，再来这里买建材。也能直接喊「买木 50」。价格：粮2/木4/石3/铁10/铜7。</div>
+      </div>`;
+
+
     // 人口分工
     html += `<div style="font-size:12px;color:#8b949e;margin-bottom:6px;">— 人口分工（闲散 ${daily.idle} 人，只吃饭不干活）—</div>`;
     html += (d.labor_meta || []).map(j => {
@@ -159,7 +225,7 @@ const RealmUI = {
           <div style="font-size:13px;color:#c9d1d9;">${j.name} <span style="color:#484f58;font-size:11px;">${j.desc}</span></div>
           <div style="display:flex;align-items:center;gap:6px;">
             <button onclick="RealmUI._changeLabor('${j.key}', -1)" style="width:26px;height:26px;background:#21262d;border:1px solid #30363d;border-radius:4px;color:#c9d1d9;cursor:pointer;font-size:14px;">−</button>
-            <span style="font-size:13px;color:#c9d1d9;min-width:24px;text-align:center;">${count}</span>
+            <input id="dm-labor-${j.key}" type="number" min="0" value="${count}" onchange="RealmUI._setLaborInput('${j.key}')" onkeydown="if(event.key==='Enter'){event.target.blur();}" style="width:64px;padding:5px 6px;background:#0d1117;border:1px solid #30363d;border-radius:6px;color:#c9d1d9;font-size:13px;text-align:center;">
             <button onclick="RealmUI._changeLabor('${j.key}', 1)" style="width:26px;height:26px;background:#21262d;border:1px solid #30363d;border-radius:4px;color:#c9d1d9;cursor:pointer;font-size:14px;">＋</button>
           </div>
         </div>`;
@@ -221,7 +287,7 @@ const RealmUI = {
           ${isWild ? `
             <div style="margin-top:8px;padding:8px 12px;background:#0d1117;border:1px solid #30363d;border-radius:8px;font-size:12px;color:#c9d1d9;">
               🐺 野怪 <b style="color:#d29922;">${wbl}</b>/${wb} 只
-              <div style="font-size:11px;color:#484f58;margin-top:2px;">用战斗指令清剿野怪（如「扫荡」「攻击」），打到只剩十分之一就能占领建城建兵营。</div>
+              <div style="font-size:11px;color:#484f58;margin-top:2px;">用战斗指令清剿：一场会来一群（含变种/精英），也可输「扫荡10只」连打（上限20只，打完才结算，死了收益全没！）。剩 ≤10% 会出现兽王，击杀后即可占领。</div>
             </div>
             ${claimable ? `
               <button onclick="RealmUI._act('claim')" style="margin-top:10px;padding:8px 18px;background:linear-gradient(135deg,#9e6a03,#d29922);border:none;border-radius:6px;color:#fff;cursor:pointer;font-size:13px;font-weight:bold;">🏴 占领此地（野怪已清完）</button>
@@ -334,6 +400,27 @@ const RealmUI = {
     next = Math.max(0, Math.min(next, Math.max(0, pop - otherSum)));
     labor[key] = next;
     this._labor = labor;
+    this._act('set_labor', { labor });
+  },
+
+  // ── 人口分工：手动输入数字（几万人也能一次填好）──
+  _setLaborInput(key) {
+    const inp = document.getElementById('dm-labor-' + key);
+    const val = parseInt((inp && inp.value) || '0', 10);
+    const d = this._data;
+    const labor = Object.assign({}, this._labor || {});
+    const pop = (d.resources && d.resources.population) || 0;
+    if (Number.isNaN(val) || val < 0) {
+      inp && (inp.value = labor[key] || 0);
+      return;
+    }
+    // 不能超过剩余人口（其他工种已占用 + 本工种），也不能让负
+    const otherSum = Object.keys(labor).filter(k => k !== key).reduce((s, k) => s + (labor[k] || 0), 0);
+    const maxAvail = Math.max(0, pop - otherSum);
+    const next = Math.max(0, Math.min(val, maxAvail));
+    labor[key] = next;
+    this._labor = labor;
+    inp && (inp.value = next);
     this._act('set_labor', { labor });
   },
 
