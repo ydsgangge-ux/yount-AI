@@ -21,6 +21,7 @@ const RealmUI = {
     this._data = data;
     this._recruitCount = {};
     this._labor = Object.assign({}, data.labor || {});
+    this._expandedRegions = {};   // 占区卡片展开态：region_id -> true
     this._renderOverlay();
     this._switchTab('realm');
   },
@@ -303,19 +304,46 @@ const RealmUI = {
     }
 
     // 占领区域列表
-    html += `<div style="font-size:12px;color:#8b949e;margin-bottom:6px;">— 占领区域（${d.regions.length}块）—</div>`;
+    html += `<div style="font-size:12px;color:#8b949e;margin-bottom:6px;">— 占领区域（${d.regions.length}块 · 待命兵 ${d.idle_army}）— <span onclick="RealmUI._expandAll()" style="cursor:pointer;text-decoration:underline;margin-left:8px;color:#8b949e;">全部展开</span></div>`;
     if (d.regions.length) {
-      html += d.regions.map(r => `
-        <div style="display:flex;justify-content:space-between;align-items:center;background:#161b22;border:1px solid #30363d;border-radius:8px;padding:9px 12px;margin-bottom:6px;">
-          <div style="font-size:12px;color:#c9d1d9;">${r.home ? '🏠' : '🏰'} <b>${r.name}</b> <span style="color:#484f58;">· ${r.region_type} · 危险${r.danger_level}</span></div>
-          <div style="font-size:11px;color:#8b949e;">人口${r.population} · 战力${r.war_power}${r.garrison ? ` · 驻军${r.garrison}` : ''}</div>
-        </div>`).join('');
+      html += d.regions.map(r => {
+        const open = !!this._expandedRegions[r.region_id];
+        const prod = r.prod || {};
+        return `
+        <div style="background:#161b22;border:1px solid #30363d;border-radius:8px;margin-bottom:6px;overflow:hidden;">
+          <div onclick="RealmUI._toggleRegion('${r.region_id}')" style="display:flex;justify-content:space-between;align-items:center;padding:9px 12px;cursor:pointer;">
+            <div style="font-size:12px;color:#c9d1d9;">${open ? '▾' : '▸'} ${r.home ? '🏠' : '🏰'} <b>${r.name}</b> <span style="color:#484f58;">· ${r.region_type} · 危险${r.danger_level}</span></div>
+            <div style="font-size:11px;color:#8b949e;">人口${r.population} · 战力${r.war_power}${r.garrison ? `<span style="color:#f0883e;"> · 驻军${r.garrison}</span>` : ''} · 🏠${r.houses_here}${r.barrack_here ? ' · ⚔️兵营' : ''}</div>
+          </div>
+          ${open ? `
+          <div style="padding:10px 12px;border-top:1px solid #30363d;">
+            <div style="font-size:11px;color:#8b949e;line-height:1.9;">
+              🏛️ 占地人口 <b style="color:#c9d1d9;">${r.population}</b> · 该地每天贡献税约 <b style="color:#d29922;">${r.tax_contribution} 金</b><br>
+              ⚒️ 约产（按人口分摊）：粮<b style="color:#3fb950;">${prod.food}</b>/天 · 木<b style="color:#e3b341;">${prod.wood}</b> · 石<b style="color:#8b949e;">${prod.stone}</b> · 铁<b style="color:#e3a25a;">${prod.iron}</b> · 铜<b style="color:#d2a679;">${prod.copper}</b><br>
+              🏠 民居 <b style="color:#c9d1d9;">${r.houses_here}</b> 座${r.barrack_here ? ' · ⚔️ 有兵营' : ' · 无兵营'}
+            </div>
+            <div style="display:flex;align-items:center;gap:8px;margin-top:10px;flex-wrap:wrap;">
+              <span style="font-size:11px;color:#f0883e;">🆓 待命兵 ${d.idle_army}</span>
+              <input id="dm-garr-${r.region_id}" type="number" min="0" value="${Math.max(1, Math.min(100, d.idle_army || 0))}" style="width:70px;padding:5px 6px;background:#0d1117;border:1px solid #30363d;border-radius:6px;color:#c9d1d9;font-size:13px;text-align:center;">
+              <button onclick="RealmUI._garrison('${r.region_id}',1)" style="padding:5px 14px;background:#1a3a1a;border:1px solid #3fb950;border-radius:6px;color:#3fb950;cursor:pointer;font-size:12px;">🛡️ 派驻军</button>
+              <button onclick="RealmUI._garrison('${r.region_id}',-1)" style="padding:5px 14px;background:#2d1a1a;border:1px solid #f85149;border-radius:6px;color:#f85149;cursor:pointer;font-size:12px;">↩️ 撤军</button>
+            </div>
+          </div>` : ''}
+        </div>`;}).join('');
     } else {
       html += `<div style="text-align:center;color:#484f58;font-size:12px;padding:20px 0;">还没有领地。领地向来是打下来的——买房只能安家，占地得靠军团战。<br>路线：招农民攒人口 → 募兵 → 攻打无主区域，先拿下一块根据地。</div>`;
     }
-
     html += `<div style="margin-top:14px;"><button onclick="RealmUI._act('tax')" style="padding:7px 16px;background:#1a2a3a;border:1px solid #d29922;border-radius:6px;color:#d29922;cursor:pointer;font-size:12px;">💰 收税（结算到今天）</button></div>`;
     main.innerHTML = html;
+  },
+
+  _toggleRegion(rid) { this._expandedRegions[rid] = !this._expandedRegions[rid]; this._renderOverlay(); this._switchTab(this._curTab); },
+  _expandAll() { const d = this._data; (d.regions||[]).forEach(r => this._expandedRegions[r.region_id] = true); this._renderOverlay(); this._switchTab(this._curTab); },
+  async _garrison(rid, sign) {
+    const inp = document.getElementById('dm-garr-' + rid);
+    const n = parseInt((inp && inp.value) || '0', 10);
+    if (!n || n <= 0) { this._toast('先输入要派驻/撤回的兵数'); return; }
+    await this._act('garrison_move', { region_id: rid, delta: sign * n });
   },
 
   // ── 兵营 Tab ──────────────────────────────────────

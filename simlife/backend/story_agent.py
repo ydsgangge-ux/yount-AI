@@ -468,23 +468,40 @@ class StoryAgent:
             if ending_data and not ending_data.get("triggered", False):
                 from simlife.backend.ending_system import HiddenEnding
                 ending = HiddenEnding.from_dict(ending_data)
-                hint = ending.get_stage_hint()
-                if hint:
-                    ending_hint = f"【世界暗流】{hint}"
-                # 如果当前阶段是区域相关，额外引导生成前往该区域的选项
                 stage = ending.get_current_stage()
+                # ── 主线定点化：只有当前区域与主线阶段相关才注入【世界暗流】。
+                #    arrival（指定区域）/explore（指定类型区域）只在这些区域提示；
+                #    combat/collect/task/climax 绑怪/物品/任务不绑区域，保持全局推进。
+                #    无关区域【世界暗流】完全不提，纯自由探索，避免"处处是主线"。
+                _cur_wm = state.get("world_map") or {}
+                _cur_rid = str(_cur_wm.get("current_region_id", "") or "")
+                _cur_reg = (_cur_wm.get("regions") or {}).get(_cur_rid) or {}
+                _cur_type = str(_cur_reg.get("region_type", "") or "")
+                _inject = True
                 if stage:
-                    stage_type = stage.get("type", "")
-                    conditions = stage.get("conditions", {})
-                    if stage_type == "arrival":
-                        target_region = conditions.get("region_id", "")
-                        if target_region:
-                            ending_region_hint = f"（暗中引导：角色的探索方向应逐步指向『{target_region}』，但不是强制的）"
-                    elif stage_type == "explore":
-                        target_type = conditions.get("region_type", "")
-                        type_label = {"town": "城镇", "wild": "野外", "dungeon": "地下城", "boss_lair": "Boss巢穴", "secret": "隐秘区域"}.get(target_type, target_type)
-                        if target_type:
-                            ending_region_hint = f"（暗中引导：角色应逐步前往未探索的{type_label}区域探索）"
+                    _st = stage.get("type", "")
+                    if _st == "arrival":
+                        _target = stage.get("conditions", {}).get("region_id", "")
+                        _inject = bool(_target) and _cur_rid == _target
+                    elif _st == "explore":
+                        _target_type = stage.get("conditions", {}).get("region_type", "")
+                        _inject = bool(_target_type) and _cur_type == _target_type
+                if _inject:
+                    hint = ending.get_stage_hint()
+                    if hint:
+                        ending_hint = f"【世界暗流】{hint}"
+                    if stage:
+                        stage_type = stage.get("type", "")
+                        conditions = stage.get("conditions", {})
+                        if stage_type == "arrival":
+                            target_region = conditions.get("region_id", "")
+                            if target_region:
+                                ending_region_hint = f"（暗中引导：角色的探索方向应逐步指向『{target_region}』，但不是强制的）"
+                        elif stage_type == "explore":
+                            target_type = conditions.get("region_type", "")
+                            type_label = {"town": "城镇", "wild": "野外", "dungeon": "地下城", "boss_lair": "Boss巢穴", "secret": "隐秘区域"}.get(target_type, target_type)
+                            if target_type:
+                                ending_region_hint = f"（暗中引导：角色应逐步前往未探索的{type_label}区域探索）"
         except Exception:
             pass
 
@@ -831,23 +848,38 @@ class StoryAgent:
             if ending_data and not ending_data.get("triggered", False):
                 from simlife.backend.ending_system import HiddenEnding
                 ending = HiddenEnding.from_dict(ending_data)
-                hint = ending.get_stage_hint()
-                if hint:
-                    ending_hint = f"\n【世界暗流】{hint}\n"
-                # 区域引导
                 stage = ending.get_current_stage()
+                # 主线定点化（同 build_context）：无关区域不注入主线暗流，纯自由探索
+                _cur_wm = state.get("world_map") or {}
+                _cur_rid = str(_cur_wm.get("current_region_id", "") or "")
+                _cur_reg = (_cur_wm.get("regions") or {}).get(_cur_rid) or {}
+                _cur_type = str(_cur_reg.get("region_type", "") or "")
+                _inject = True
                 if stage:
-                    stage_type = stage.get("type", "")
-                    conditions = stage.get("conditions", {})
-                    if stage_type == "arrival":
-                        target_region = conditions.get("region_id", "")
-                        if target_region:
-                            ending_region_hint = f"\n【命运指向】暗中的线索指向『{target_region}』，那里可能有重要的发现。\n"
-                    elif stage_type == "explore":
-                        target_type = conditions.get("region_type", "")
-                        type_label = {"town": "城镇", "wild": "野外", "dungeon": "地下城", "boss_lair": "Boss巢穴", "secret": "隐秘区域"}.get(target_type, target_type)
-                        if target_type:
-                            ending_region_hint = f"\n【命运指向】未探索的{type_label}区域中隐藏着关键线索。\n"
+                    _st = stage.get("type", "")
+                    if _st == "arrival":
+                        _target = stage.get("conditions", {}).get("region_id", "")
+                        _inject = bool(_target) and _cur_rid == _target
+                    elif _st == "explore":
+                        _target_type = stage.get("conditions", {}).get("region_type", "")
+                        _inject = bool(_target_type) and _cur_type == _target_type
+                if _inject:
+                    hint = ending.get_stage_hint()
+                    if hint:
+                        ending_hint = f"\n【世界暗流】{hint}\n"
+                    # 区域引导
+                    if stage:
+                        stage_type = stage.get("type", "")
+                        conditions = stage.get("conditions", {})
+                        if stage_type == "arrival":
+                            target_region = conditions.get("region_id", "")
+                            if target_region:
+                                ending_region_hint = f"\n【命运指向】暗中的线索指向『{target_region}』，那里可能有重要的发现。\n"
+                        elif stage_type == "explore":
+                            target_type = conditions.get("region_type", "")
+                            type_label = {"town": "城镇", "wild": "野外", "dungeon": "地下城", "boss_lair": "Boss巢穴", "secret": "隐秘区域"}.get(target_type, target_type)
+                            if target_type:
+                                ending_region_hint = f"\n【命运指向】未探索的{type_label}区域中隐藏着关键线索。\n"
         except Exception:
             pass
         # ── 区域完成状态约束 ──

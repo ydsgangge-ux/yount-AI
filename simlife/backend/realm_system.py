@@ -267,6 +267,8 @@ def ensure_realm(state: Dict, world_map=None) -> Dict:
     realm.setdefault("army", [])
     realm.setdefault("generals", [])
     realm.setdefault("last_settle_day", _now_day(state))
+    # 玩家驻军：{region_id: 驻扎士兵数}，驻军从全局 army 抽调（待命 = 总兵力 − 已驻之和），不凭空造兵
+    realm.setdefault("garrison", {})
 
     if not world_map:
         return realm
@@ -541,8 +543,8 @@ def settle_realm_by_day(state: Dict, world_map=None) -> List[Dict]:
     owned = [rid for rid in realm.get("regions", []) or [] if _is_player_region(state, world_map, rid)]
     realm["regions"] = owned
     res = realm["resources"]
-    pop_sum = _land_population(state, world_map)
-    res["population_max"] = housing_capacity(state) + house_capacity(state) + pop_sum
+    # 玩家领地人口上限 = 自建住房+领地民居容量（区域原住民不并入，招募/建房才算我的）
+    res["population_max"] = housing_capacity(state) + house_capacity(state)
     normalize_labor(realm)
 
     if steps <= 0:
@@ -587,7 +589,7 @@ def settle_realm_by_day(state: Dict, world_map=None) -> List[Dict]:
                 worked += 1
         goods = worked * 2
         res["goods"] = res.get("goods", 0) + goods
-        res["gold"] = res.get("gold", 0) + goods * 6
+        res["gold"] = res.get("gold", 0) + goods * 20  # 商品售价 20金/件（增产后才够覆盖原料等值，工匠不亏本）
         total_goods += goods
 
         # 税收：人口×0.05 + 区域数×2（人多才能收税）
@@ -660,7 +662,7 @@ def recruit_peasants(state: Dict, count: int, char: Dict, world_map=None) -> Dic
     if gold < cost:
         return {"ok": False, "msg": f"金币不够：招 {count} 名农民需 {cost} 金（你身上 {gold} 金）。"}
     # 住房容量：农民得先有地方住（帝国时代式），占区后领地民居并入容量
-    cap = housing_capacity(state) + house_capacity(state) + _land_population(state, world_map)
+    cap = housing_capacity(state) + house_capacity(state)
     cur = realm["resources"].get("population", 0)
     if cur + count > cap:
         return {"ok": False,
@@ -814,7 +816,7 @@ def build_house(state: Dict, region_id: str, char: Dict, world_map=None) -> Dict
     res["stone"] = max(0, res.get("stone", 0) - cost["stone"])
     realm.setdefault("houses", []).append({"region_id": rid, "level": 1})
     # 人口上限即时刷新（不用等下次结算），空房吸引居民搬入
-    res["population_max"] = house_capacity(state) + housing_capacity(state) + _land_population(state, world_map)
+    res["population_max"] = house_capacity(state) + housing_capacity(state)
     new_max = res["population_max"]
     pay = f"（金库 -{cost['gold'] - use_char}" + (f"，个人 -{use_char}" if use_char else "") + " 金）"
     return {"ok": True,
@@ -908,6 +910,41 @@ def claim_region(state: Dict, world_map, region=None) -> Dict:
             "msg": f"🏴 野怪溃散殆尽，你正式占领了「{region.name}」！可在此修建住房、兵营，收税开垦。"}
 
 
+# ── 玩家驻军（从全局 army 抽调，摆到哪里看见哪里）────────────────
+
+def garrison_move(state: Dict, region_id: str, delta: int, world_map=None) -> Dict:
+    """往某块占领地派驻/撤驻军。
+    驻军从全局兵里抽调：待命兵 = 总兵力 − 已驻之和，不凭空造兵也不重复计数。
+    delta>0 派驻军（从待命调），delta<0 撤走（回到待命）。
+    返回 {ok, msg, region_id, garrison, idle}。"""
+    realm = ensure_realm(state)
+    if not realm.get("regions"):
+        return {"ok": False, "msg": "还没有领地，无从驻军。先打下一块占领地吧。"}
+    region = world_map.get_region(region_id) if world_map else None
+    if not region or getattr(region, "owner", None) != "player":
+        return {"ok": False, "msg": "这块地还不是你的领地，无法驻军。"}
+    g = realm.setdefault("garrison", {})
+    cur = int(g.get(region_id, 0) or 0)
+    delta = int(delta or 0)
+    total = army_total(state)
+    idle = total - sum(int(v or 0) for v in g.values())
+    if delta > 0:
+        if idle <= 0:
+            return {"ok": False, "msg": f"现在没有待命兵可派驻（总兵力 {total}，已全部分出去驻守）。先去兵营招兵吧。"}
+        move = min(delta, idle)
+        g[region_id] = cur + move
+        return {"ok": True, "region_id": region_id, "garrison": g[region_id], "idle": idle - move,
+                "msg": f"派 {move} 兵驻守「{region.name}」（该地驻军 {g[region_id]}，待命 {idle - move}）。"}
+    move_now = min(-delta, cur)
+    if move_now <= 0:
+        return {"ok": False, "msg": f"「{region.name}」没有驻军可撤。"}
+    g[region_id] = cur - move_now
+    if g[region_id] <= 0:
+        g.pop(region_id, None)
+    return {"ok": True, "region_id": region_id, "garrison": int(g.get(region_id, 0) or 0), "idle": idle + move_now,
+            "msg": f"从「{region.name}」撤 {move_now} 兵回待命（该地驻军 {int(g.get(region_id, 0) or 0)}，待命 {idle + move_now}）。"}
+
+
 # ── 领地视图（前端） ──────────────────────────────
 
 def get_realm_view(state: Dict, world_map) -> Dict:
@@ -918,19 +955,30 @@ def get_realm_view(state: Dict, world_map) -> Dict:
 
     regions_info = []
     pop_sum = 0
+    gmap = realm.setdefault("garrison", {})
+    # 占地税的"自建人口税"部分按区平分（区域原住民不计入玩家税收）
+    _nctx = max(1, len(owned))
+    _share_ctx = int(int(res.get("population", 0) or 0) * GOLD_TAX_PER_POP) // _nctx
     for rid in owned:
         r = world_map.regions.get(rid) if world_map else None
         p = int(r.population or 0) if r else 0
         pop_sum += p
+        # 这座占地里的民居/兵营（只看所属该地的）
+        houses_here = sum(1 for h in (realm.get("houses") or []) if h.get("region_id") == rid)
+        barrack_here = any(b.get("region_id") == rid for b in (realm.get("barracks") or []))
         regions_info.append({
             "region_id": rid,
             "name": r.name if r else rid,
             "region_type": r.region_type if r else "unknown",
             "danger_level": r.danger_level if r else 0,
-            "garrison": r.garrison if r else 0,
+            "garrison": int(gmap.get(rid, 0) or 0),   # 玩家驻军（非该地原守军）
             "population": p,
             "war_power": r.war_power if r else 0,
             "home": bool(r and r.home),
+            "tax_contribution": GOLD_TAX_PER_REGION + _share_ctx,   # 占地税+该区均摊的自建人口税（不再算区域原住民）
+            "houses_here": houses_here,
+            "barrack_here": barrack_here,
+            "pop_share": (p / pop_sum) if p and pop_sum else 0,  # 该地人口占全局比重（估产分摊用）
         })
 
     army = []
@@ -968,8 +1016,8 @@ def get_realm_view(state: Dict, world_map) -> Dict:
                     "claimable": wild_beasts_claimable(cur),
                     "home": cur.home}
 
-    # 人口上限即时反映（不依赖是否结算过）：住房容量 + 领地人口
-    res["population_max"] = housing_capacity(state) + house_capacity(state) + pop_sum
+    # 人口上限即时反映（不依赖是否结算过）：仅玩家自建住房+领地民居容量
+    res["population_max"] = housing_capacity(state) + house_capacity(state)
     pop = int(res.get("population", 0) or 0)
     normalize_labor(realm)  # 人口变动后工种不超编，UI 数字才真实
     labor = get_labor(realm)
@@ -980,31 +1028,46 @@ def get_realm_view(state: Dict, world_map) -> Dict:
     stonew, ironw = int(labor.get("stone", 0)), int(labor.get("iron", 0))
     copperw, artisans = int(labor.get("copper", 0)), int(labor.get("artisans", 0))
     soldiers = army_total(state)
-    goods_income = artisans * 2
+    # 工匠实际可开工数：按"当日产后原料库存"估算（与 settle 逐工耗料一致，缺料停工，避免虚高）
+    _af = int(res.get("food", 0) or 0) + farmers * 4
+    _aw = int(res.get("wood", 0) or 0) + woodw * 3
+    _as = int(res.get("stone", 0) or 0) + stonew * 3
+    _ao = int(res.get("iron", 0) or 0) + int(res.get("copper", 0) or 0) + ironw + copperw
+    _workable = max(0, min(artisans, _af // 4, _aw // 2, _as, _ao))
+    goods_income = _workable * 2
     labor_meta = [
         {"key": "farmers", "name": "农民", "desc": "产粮 4/人/天"},
         {"key": "wood", "name": "伐木工", "desc": "伐木 3/人/天"},
         {"key": "stone", "name": "采石工", "desc": "采石 3/人/天"},
         {"key": "iron", "name": "铁矿工", "desc": "采铁 1/人/天"},
         {"key": "copper", "name": "铜矿工", "desc": "采铜 1/人/天"},
-        {"key": "artisans", "name": "工匠", "desc": "耗4粮2木1石1矿 → 2商品卖12金"},
+        {"key": "artisans", "name": "工匠", "desc": "耗4粮2木1石1矿 → 2商品卖40金（净赚）"},
     ]
     for m in labor_meta:
         m["count"] = int(labor.get(m["key"], 0) or 0)
     daily = {
         "tax_gold": tax_gold,
         "food_income": farmers * 4,
-        "food_need": pop + soldiers,
+        "food_need": pop + soldiers + artisans * 4,   # 含工匠原料粮（每工4粮），与实际结算一致
         "wood_income": woodw * 3,
         "stone_income": stonew * 3,
         "iron_income": ironw,
         "copper_income": copperw,
         "goods_income": goods_income,
-        "gold_income": tax_gold + goods_income * 6,
+        "gold_income": tax_gold + goods_income * 20,   # 商品 20金/件，且按"可开工数"不虚高
         "gold_need": int(soldiers * ARMY_PAY_PER_UNIT),
         "assigned": assigned,
         "idle": max(0, pop - assigned),
     }
+    # 每块占地：按人口占比分摊全局产出（labor 是全局的，这里只做"估产"呈现）
+    idle_army = soldiers - sum(int(x.get("garrison", 0) or 0) for x in regions_info)
+    for ri in regions_info:
+        sh = ri.get("pop_share", 0)
+        ri["prod"] = {
+            "food": int(farmers * 4 * sh), "wood": int(woodw * 3 * sh),
+            "stone": int(stonew * 3 * sh), "iron": int(ironw * sh),
+            "copper": int(copperw * sh),
+        }
     # 兵营分布：主营 + 分兵营（带区域名，方便前端展示）
     barracks = realm.get("barracks", []) or []
     barracks_list = [{"region_id": "base", "name": "大本营",
@@ -1053,10 +1116,12 @@ def get_realm_view(state: Dict, world_map) -> Dict:
         "barracks_upgrade_cost": barracks_upgrade_cost(state),
         "army": army,
         "army_total": soldiers,
+        "garrison": {rid: cnt for rid, cnt in gmap.items() if int(cnt or 0) > 0},
+        "idle_army": max(0, idle_army),
         "army_power": int(army_power(state)),
         "hero_power": hero_power(state.get("user_character") or {}),
         "hero_power_ai": hero_power(state.get("character") or {}),
-        "food_cost_per_day": pop + soldiers,
+        "food_cost_per_day": pop + soldiers + artisans * 4,   # 含工匠原料粮，与 food_need 一致
         "unlocked_jobs": [{"job": j, "name": JOB_NAMES.get(j, j)} for j in unlocked_jobs(state)],
         "factions": factions,
         "current_region": cur_info,

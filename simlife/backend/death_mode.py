@@ -1045,7 +1045,7 @@ class DeathModeEngine:
         from simlife.backend.realm_system import (
             ensure_realm, settle_realm_by_day, collect_tax, recruit_units, recruit_peasants,
             upgrade_barracks, battle_region, claim_region, donate_gold_to_realm,
-            buy_resource_to_realm, RESOURCE_BUY_NAMES, RESOURCE_BUY_PRICES, JOB_NAMES,
+            buy_resource_to_realm, garrison_move, RESOURCE_BUY_NAMES, RESOURCE_BUY_PRICES, JOB_NAMES,
         )
         a = (action or "").strip()
         if not a or state.get("in_combat"):
@@ -1107,6 +1107,22 @@ class DeathModeEngine:
                 return self._realm_result(state, a, f"买多少{RESOURCE_BUY_NAMES[_key]}？例「买{RESOURCE_BUY_NAMES[_key]} 50」。", record=False)
             amount = max(1, min(100000, int(_m.group(1))))
             r = buy_resource_to_realm(state, _key, amount)
+            return self._realm_result(state, a, r["msg"], record=r["ok"])
+        # ── 驻军/撤军（对当前所在区域，口令最稳；跨地部署用军事页按钮）──
+        # 「驻军/派兵驻守/镇守/驻扎 N」→ 当前区域驻 N 兵；「撤军/撤防/调回 N」→ 当前区域撤 N 兵
+        _is_garrison = any(k in a for k in ("驻军", "派兵驻守", "驻守", "驻扎", "派兵镇守", "镇守"))
+        _is_retreat = any(k in a for k in ("撤军", "撤防", "调回", "退兵", "撤回"))
+        if _is_garrison or _is_retreat:
+            import re as _re
+            _m = _re.search(r"(\d+)", a)
+            if not _m:
+                return self._realm_result(state, a, "驻/撤多少兵？例「驻军 200」派 200 兵守当前地，「撤军 100」调回 100 兵。", record=False)
+            _count = max(1, int(_m.group(1)))
+            _rid = str(getattr(self.world_map, "current_region_id", "") or "")
+            if not _rid:
+                return self._realm_result(state, a, "当前不在任何区域，无法定位驻军地点。", record=False)
+            _delta = _count if _is_garrison else -_count
+            r = garrison_move(state, _rid, _delta, self.world_map)
             return self._realm_result(state, a, r["msg"], record=r["ok"])
         # ── 升级兵营 ──
         if any(k in a for k in ("升级兵营", "扩建兵营", "兵营升级")):
@@ -3773,6 +3789,49 @@ class DeathModeEngine:
         # 7. story_summary 更新为章节总结（传承到下一章）
         state["story_summary"] = chapter_summary
 
+        # 7.5 新篇章定位：随机传送到一个非当前区域，并收束原区域剧情线，让剧情真正换线
+        try:
+            from simlife.worlds import world_manager as _wm
+            _world_id = (state.get("world_setting", {}) or {}).get("world_id", "")
+            _old_rid = str(getattr(self.world_map, "current_region_id", "") or "")
+
+            def _clear_region_story(rid: str) -> None:
+                """清空区域文件的剧情进度（story_agent 读文件，须落盘才有效）"""
+                if not _world_id or not rid:
+                    return
+                try:
+                    _reg = _wm.load_region(_world_id, rid)
+                    if not _reg:
+                        return
+                    if _reg.get("story_state") or _reg.get("story_progress") or _reg.get("completed"):
+                        _reg["story_state"] = ""
+                        _reg["story_progress"] = ""
+                        _reg["completed"] = True
+                        _wm.save_region(_world_id, _reg)
+                except Exception:
+                    pass
+
+            # 收束原区域剧情线（写区域文件，防止旧叙事继续承接）
+            _clear_region_story(_old_rid)
+            # 随机选一个非当前、非出生区域的传送目标
+            _starts = [self.world_map.start_region_id] if self.world_map.start_region_id else []
+            _cands = [rid for rid in self.world_map.regions.keys() if rid != _old_rid and rid not in _starts]
+            if not _cands:
+                _cands = [rid for rid in self.world_map.regions.keys() if rid != _old_rid]
+            _new_rid = random.choice(_cands) if _cands else (_old_rid or "")
+            if _new_rid:
+                self.world_map.current_region_id = _new_rid
+                _new_reg = self.world_map.get_region(_new_rid)
+                _new_name = _new_reg.name if _new_reg else _new_rid
+                state["story"]["current_location"] = _new_name
+                state["story"]["region_id"] = _new_rid
+                state["story"]["current_region_id"] = _new_rid
+                # 清空新区域文件旧进度，不缺省承接旧剧情
+                _clear_region_story(_new_rid)
+                print(f"[DeathMode] 新篇章传送：{_old_rid} → {_new_rid}（原剧情已收束）")
+        except Exception as e:
+            print(f"[DeathMode] 新篇章定位/传送失败: {e}")
+
         # 8. 恢复角色 HP/MP（新章节开始，状态回满）
         char["hp"] = char.get("max_hp", char.get("hp", 100))
         char["mp"] = char.get("max_mp", char.get("mp", 50))
@@ -3810,6 +3869,11 @@ class DeathModeEngine:
         # 10. 生成新章节开场叙事
         new_chapter_narrative = ""
         try:
+            # 读取当前所在的新区域（已在 7.5 传送过去），开篇必须落定在这里，不复述前作地点
+            _cur_reg = self.world_map.get_current_region() if self.world_map else None
+            _new_name = _cur_reg.name if _cur_reg else "一片陌生的新区域"
+            _new_desc = (_cur_reg.description[:120] if _cur_reg and _cur_reg.description else "")
+            _open_line = f"他们来到了一个新地方——{_new_name}。"
             opening_prompt = f"""你是死亡模式人生模拟器的叙事Agent。一个新的章节即将开始。
 
 【前作传承】
@@ -3819,20 +3883,31 @@ class DeathModeEngine:
 {char_name}（Lv.{char.get('level', 1)}）
 {f"同伴：{user_name}（Lv.{user_char.get('level', 1)}）" if user_name else ""}
 
+【当前所在新区域】（玩家已离开前作冒险地，传送到这里）
+区域名：{_new_name}
+区域描述：{_new_desc or "（未知地带）"}
+
 【新章节】第{state['story']['current_chapter']}章
 
-请生成一段新章节的开场叙事（150-200字），描述前作结局后世界的变化，以及新的冒险如何开始。
-要求：
-1. 自然衔接前作结局，不要生硬转折
-2. 暗示新的危机或冒险方向，但不透露隐藏结局
-3. 保持开放世界的氛围，角色可以自由探索
+请续写开篇（150-200字）。硬性规则：
+1. 开头第一句强制定为「{_open_line}」，不得改动。
+2. 开篇必须描绘「{_new_name}」这个新区域的环境与氛围，角色的冒险从这个新地方开始。
+3. 前作结局只作为角色携带的成长与记忆背景，不得复述或延续前作的具体地标/场景/线索（如石厅、双钥之类前作地点）。
+4. 暗示新的危机方向，但不透露隐藏结局；保持开放世界氛围。
 """
             new_chapter_narrative = self.llm.generate(
                 opening_prompt, max_tokens=400, temperature=0.7, thinking=False
             ).strip()
+            # 强注入地点开场，防止 LLM 承接前作场景
+            if new_chapter_narrative:
+                new_chapter_narrative = f"{_open_line}\n{new_chapter_narrative}"
+            else:
+                new_chapter_narrative = f"{_open_line}\n第{state['story']['current_chapter']}章开始了。{char_name}的冒险还要继续……"
         except Exception as e:
             print(f"[DeathMode] 新章节开场叙事生成失败: {e}")
-            new_chapter_narrative = f"第{state['story']['current_chapter']}章开始了。{char_name}的冒险还在继续……"
+            _cur_reg = self.world_map.get_current_region() if self.world_map else None
+            _open_line = f"他们来到了一个新地方——{_cur_reg.name if _cur_reg else '一片陌生的新区域'}。"
+            new_chapter_narrative = f"{_open_line}\n第{state['story']['current_chapter']}章开始了。{char_name}的冒险还要继续……"
 
         # 更新场景描述
         state["story"]["scene_description"] = new_chapter_narrative

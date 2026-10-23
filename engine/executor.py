@@ -24,12 +24,27 @@ from engine.tools import execute_tool, get_all_schemas, get_tool_risk, TOOL_REGI
 ConfirmCallback = Callable[[str, dict], bool]
 
 
-def default_confirm(tool_name: str, params: dict) -> bool:
-    """默认：命令行询问用户"""
+def default_confirm(tool_name: str, params: dict, timeout: int = 60) -> bool:
+    """默认：命令行询问用户；timeout 秒内无输入则自动拒绝（默认安全，高风险不放行）。"""
+    import threading
     print(f"\n⚠️  [高风险操作] 工具：{tool_name}")
     print(f"   参数：{json.dumps(params, ensure_ascii=False)[:200]}")
-    ans = input("   是否允许执行？(y/N) ").strip().lower()
-    return ans == "y"
+    print(f"   是否允许执行？(y/N) [{timeout}s 内无输入将自动拒绝] ", end="", flush=True)
+    result = {"answer": None}
+
+    def _ask():
+        try:
+            result["answer"] = input().strip().lower()
+        except Exception:
+            result["answer"] = "n"
+
+    t = threading.Thread(target=_ask, daemon=True)
+    t.start()
+    t.join(timeout=timeout)
+    if result["answer"] is None:
+        print(f"\n   （{timeout}s 无输入，自动拒绝）")
+        return False
+    return result["answer"] == "y"
 
 
 class BLayerExecutor:

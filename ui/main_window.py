@@ -6452,7 +6452,7 @@ class MainWindow(QMainWindow):
         self._worker.start()
 
     def _on_confirm_requested(self, tool_name: str, params: dict):
-        """主线程槽：弹确认框并回传结果给工作线程"""
+        """主线程槽：弹确认框并回传结果给工作线程；60s 无操作自动关闭（默认拒绝），保证无人值守也能跑完"""
         box = QMessageBox()
         box.setWindowTitle("⚠️  高风险操作确认")
         box.setText(
@@ -6466,6 +6466,8 @@ class MainWindow(QMainWindow):
         )
         box.setDefaultButton(QMessageBox.StandardButton.No)
         box.setStyleSheet(DARK_QSS)
+        # 60s 无输入自动关闭 → exec() 返回 Reject → 默认拒绝（高风险不放行），无人值守也能跑完
+        QTimer.singleShot(60000, box.close)
         result = (box.exec() == QMessageBox.StandardButton.Yes)
         self._worker.set_confirm_result(result)
 

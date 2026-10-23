@@ -176,6 +176,16 @@ const DeathModePanel = {
     }
   },
 
+  // ── 手动刷新行动记录：绕过去重，强制重新拉取 8769 日志并重渲染 ──
+  async refreshLog() {
+    this._lastLogTotal = null;   // 清掉去重缓存，确保强制重渲染
+    const btn = document.getElementById('dmLogRefreshBtn');
+    const old = btn ? btn.textContent : '';
+    if (btn) btn.textContent = '↻ 刷新中…';
+    await this._renderLog();
+    if (btn) setTimeout(() => { btn.textContent = old; }, 800);
+  },
+
   _renderLogEntry(log) {
     const type = log.type || 'action';
     const d = log.data || {};
