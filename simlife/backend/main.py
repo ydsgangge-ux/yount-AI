@@ -1668,14 +1668,71 @@ def _scene_to_image_prompt(ctx: dict) -> str:
     return "a mysterious fantasy landscape, epic scenery, highly detailed, cinematic lighting, masterpiece"
 
 
+def _comfyui_online(timeout: float = 2.0) -> bool:
+    """快速探测本地 ComfyUI 是否在线"""
+    try:
+        import urllib.request
+        from engine.tools import _comfyui_url
+        base = _comfyui_url().rstrip("/")
+        req = urllib.request.Request(f"{base}/system_stats",
+                                     headers={"User-Agent": "SimLife"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status == 200
+    except Exception:
+        return False
+
+
+def _image_provider_pref() -> str:
+    """读取图片生成方式偏好：auto / comfyui / cogview"""
+    try:
+        from desktop.config import load_config
+        return (load_config().get("image_provider") or "auto").strip().lower()
+    except Exception:
+        return "auto"
+
+
+def _generate_scene_image(prompt: str) -> dict:
+    """
+    场景图出图：按 image_provider 偏好选择。
+    auto：本地 ComfyUI 在线则优先，否则在智谱大模型有 Key 时用 CogView-3-Flash。
+    """
+    pref = _image_provider_pref()
+    errors = []
+
+    use_comfy = pref == "comfyui" or (pref == "auto" and _comfyui_online())
+    use_cogview = pref in ("auto", "cogview")
+
+    # 1. 本地 ComfyUI
+    if use_comfy:
+        try:
+            from engine.tools import generate_image_comfy
+            r = generate_image_comfy(prompt=prompt, no_human=True, width=1024, height=768)
+            if r.get("ok"):
+                r["provider"] = "comfyui"
+                return r
+            errors.append(f"ComfyUI：{r.get('error', '未知错误')}")
+        except Exception as e:
+            errors.append(f"ComfyUI：{e}")
+    elif pref == "auto":
+        errors.append("ComfyUI 未运行")
+
+    # 2. 智谱 CogView-3-Flash（免费，需智谱 Key）
+    if use_cogview:
+        try:
+            from engine.image_gen import generate_image_cogview
+            r = generate_image_cogview(prompt, size="1344x768")
+            if r.get("ok"):
+                return r
+            errors.append(f"CogView-3-Flash：{r.get('error', '未知错误')}")
+        except Exception as e:
+            errors.append(f"CogView-3-Flash：{e}")
+
+    return {"ok": False, "error": "；".join(errors) or "没有可用的图片生成方式"}
+
+
 @app.post("/api/death-mode/generate-scene-image")
 def api_death_mode_generate_scene_image():
-    """一键生成当前场景图（提取区域设定+最近行动，动态生成提示词，调用本地 ComfyUI）"""
-    try:
-        from engine.tools import generate_image_comfy
-    except Exception as e:
-        return {"ok": False, "error": f"图像生成模块不可用: {e}"}
-
+    """一键生成当前场景图（提取区域设定+最近行动，动态生成提示词）"""
     # 1. 获取当前游戏状态与场景上下文
     from simlife.backend.death_mode import DeathModeEngine
     engine = DeathModeEngine()
@@ -1688,9 +1745,9 @@ def api_death_mode_generate_scene_image():
     # 2. 动态生成英文提示词（区域设定 + 行动内容）
     prompt = _scene_to_image_prompt(ctx)
 
-    # 3. 调用 ComfyUI 生成（纯场景/怪物，无人类角色）
+    # 3. 出图：ComfyUI 优先，其次智谱 CogView-3-Flash
     try:
-        result = generate_image_comfy(prompt=prompt, no_human=True, width=1024, height=768)
+        result = _generate_scene_image(prompt)
     except Exception as e:
         return {"ok": False, "error": f"生成失败: {e}"}
 
@@ -2891,6 +2948,9 @@ def api_death_mode_realm_action(data: dict):
     elif op == "buy_resource":
         # 购买领地资源：用领地金库金币买粮/木/石/铁/铜进仓库（先捐金库再用金库买）
         r = RS.buy_resource_to_realm(state, data.get("res", "food"), data.get("amount", 0))
+    elif op == "garrison_move":
+        # 往某块占领地派驻/撤驻军（delta>0 派驻，delta<0 撤）
+        r = RS.garrison_move(state, data.get("region_id", ""), data.get("delta", 0), engine.world_map)
     else:
         return {"error": "bad_op", "message": f"未知操作：{op}"}
 

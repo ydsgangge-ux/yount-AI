@@ -878,7 +878,7 @@ const DeathModeUI = {
     if (!btn) return;
     if (btn.dataset.busy === '1') return;
     btn.dataset.busy = '1';
-    btn.textContent = '⏳ 生成中…（约30-60秒）';
+    btn.textContent = '⏳ 生成中…（约10-60秒）';
     btn.disabled = true;
 
     // 进度遮罩
@@ -889,7 +889,7 @@ const DeathModeUI = {
       <div style="background:#0d1117;border:1px solid #58a6ff;border-radius:12px;padding:32px 40px;text-align:center;max-width:400px;width:90%;">
         <div style="font-size:36px;margin-bottom:12px;">🖼️</div>
         <div style="color:#58a6ff;font-size:15px;font-weight:bold;margin-bottom:8px;">正在绘制当前场景…</div>
-        <div style="color:#8b949e;font-size:12px;line-height:1.7;">本地 ComfyUI 生成中<br>通常需要 30-60 秒，请稍候</div>
+        <div style="color:#8b949e;font-size:12px;line-height:1.7;">本地 ComfyUI / 智谱 CogView 生成中<br>通常需要 10-60 秒，请稍候</div>
         <div style="margin-top:14px;height:3px;background:#21262d;border-radius:2px;overflow:hidden;">
           <div style="width:100%;height:100%;background:linear-gradient(90deg,#58a6ff,#a371f7);animation:dm-scene-slide 1.2s ease-in-out infinite;"></div>
         </div>
@@ -941,7 +941,7 @@ const DeathModeUI = {
         <img src="${data.image_url || ''}" style="max-width:100%;max-height:62vh;border-radius:8px;border:1px solid #30363d;display:block;margin:0 auto;" onerror="this.parentNode.insertAdjacentHTML('afterbegin','<div style=color:#f85149;font-size:12px;padding:20px;>图片加载失败</div>');this.remove();"/>
         ${ctxHtml}
         <div style="margin-top:10px;font-size:11px;color:#8b949e;text-align:left;word-break:break-all;">提示词：${prompt || '（无）'}</div>
-        <div style="margin-top:8px;font-size:11px;color:#3fb950;">已保存到本地图片目录，可在主程序中查看</div>
+        <div style="margin-top:8px;font-size:11px;color:#3fb950;">由 ${data.provider === 'cogview' ? '智谱 CogView-3-Flash' : '本地 ComfyUI'} 生成，已保存到本地图片目录，可在主程序中查看</div>
       </div>`;
     document.body.appendChild(modal);
     modal.querySelector('#dm-scene-close').addEventListener('click', () => modal.remove());

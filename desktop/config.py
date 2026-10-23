@@ -62,6 +62,10 @@ DEFAULT_CONFIG = {
     "sensor_mqtt_host":  "localhost",
     "sensor_mqtt_port":  1883,
     "sensor_push_interval": 30,  # 推送间隔（秒）
+    # ── 图片生成（场景图 / 自拍 / 风景）──
+    # auto：本地 ComfyUI 在线则优先；否则有智谱 Key 用 CogView-3-Flash；再降级 pollinations
+    # comfyui / cogview / pollinations：强制指定单一通道
+    "image_provider":     "auto",
     # ── 思考模式（Thinking Mode）──
     "thinking_mode":      "auto",  # "auto" / "always_on" / "always_off"
     "thinking_effort":    "high", # 思考深度：low/medium/high/max

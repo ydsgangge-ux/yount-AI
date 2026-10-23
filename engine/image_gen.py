@@ -4,6 +4,7 @@ pollinations.ai 图片生成模块
 """
 
 import os
+import json
 import uuid
 import time
 import random
@@ -32,6 +33,156 @@ def get_image_dir() -> Path:
     d = root / "images"
     d.mkdir(parents=True, exist_ok=True)
     return d
+
+
+# ══════════════════════════════════════════════════════
+# 智谱 CogView-3-Flash（免费出图，需智谱 API Key）
+# ══════════════════════════════════════════════════════
+ZHIPU_IMAGE_URL = "https://open.bigmodel.cn/api/paas/v4/images/generations"
+COGVIEW_DEFAULT_MODEL = "cogview-3-flash"
+# CogView-3-Flash 支持的尺寸（其他尺寸会报错，自动回退 1024x1024）
+COGVIEW_SIZES = ("1024x1024", "768x1344", "864x1152", "1344x768",
+                 "1152x864", "1440x720", "720x1440")
+
+
+def _read_main_config() -> dict:
+    """读取主程序配置 config.json（与 desktop.config 同一位置）"""
+    if os.name == "nt":
+        path = Path(os.environ.get("APPDATA", str(Path.home()))) / "AGI-Desktop" / "config.json"
+    else:
+        path = Path.home() / ".agi-desktop" / "config.json"
+    try:
+        if path.exists():
+            return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        pass
+    return {}
+
+
+def get_zhipu_api_key() -> str:
+    """
+    查找可用的智谱 API Key（CogView-3-Flash 出图用），没有则返回空串。
+
+    说明：配置文件里只保存「当前选中厂商」的一个主 LLM Key（api_key），
+    另外可能有独立的 Vision Key（vision_api_key）。因此按以下顺序取用：
+      1. SimLife 独立 LLM 配置（llm_provider=zhipu + llm_api_key）
+      2. 主 LLM 为智谱（api_provider=zhipu + api_key）
+      3. 多模态为智谱（vision_provider=zhipu + vision_api_key）
+    不做「盲猜哪把 Key 是智谱的」，只用明确标记为智谱的 Key，避免把
+    其他厂商的 Key 发给智谱接口。
+    """
+    cfg = _read_main_config()
+
+    # 1. SimLife 独立 LLM 配置
+    simlife_cfg_path = Path(__file__).parent.parent / "simlife" / "data" / "simlife_config.json"
+    try:
+        if simlife_cfg_path.exists():
+            sl = json.loads(simlife_cfg_path.read_text(encoding="utf-8"))
+            sl_provider = (sl.get("llm_provider") or "").strip().lower()
+            sl_key = (sl.get("llm_api_key") or "").strip()
+            if sl_provider == "zhipu" and sl_key:
+                return sl_key
+    except Exception:
+        pass
+
+    # 2. 主 LLM 为智谱
+    if (cfg.get("api_provider") or "").strip().lower() == "zhipu":
+        key = (cfg.get("api_key") or "").strip()
+        if key:
+            return key
+
+    # 3. 多模态为智谱（单独填了 Vision Key 的情况）
+    if (cfg.get("vision_provider") or "").strip().lower() == "zhipu":
+        vkey = (cfg.get("vision_api_key") or "").strip()
+        if vkey:
+            return vkey
+
+    return ""
+
+
+def generate_image_cogview(prompt: str, size: str = "1024x1024",
+                           model: str = COGVIEW_DEFAULT_MODEL) -> dict:
+    """
+    用智谱 CogView-3-Flash 生成图片，并下载到本地图片目录
+    （CogView 返回的 URL 有时效，必须落盘）。
+
+    返回 {"ok": True, "image_path", "prompt", "provider", ...}
+    或   {"ok": False, "error"}
+    """
+    api_key = get_zhipu_api_key()
+    if not api_key:
+        return {"ok": False, "error": "未检测到智谱 API Key（需将 api_provider 设为 zhipu 并填写 Key）"}
+
+    def _call(_size: str) -> dict:
+        body = json.dumps({
+            "model": model,
+            "prompt": prompt,
+            "size": _size,
+        }, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(
+            ZHIPU_IMAGE_URL, data=body, method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {api_key}",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            return json.loads(resp.read())
+
+    try:
+        data = _call(size)
+    except urllib.error.HTTPError as e:
+        err = e.read().decode("utf-8", errors="replace")
+        print(f"[CogView] HTTP {e.code}: {err[:200]}")
+        if size != "1024x1024":
+            try:
+                data = _call("1024x1024")
+            except urllib.error.HTTPError as e2:
+                err2 = e2.read().decode("utf-8", errors="replace")
+                return {"ok": False, "error": f"CogView 生成失败: HTTP {e2.code} {err2[:200]}"}
+            except Exception as e2:
+                return {"ok": False, "error": f"CogView 生成失败: {e2}"}
+        else:
+            return {"ok": False, "error": f"CogView 生成失败: HTTP {e.code} {err[:200]}"}
+    except Exception as e:
+        return {"ok": False, "error": f"CogView 请求失败: {e}"}
+
+    url = ""
+    try:
+        items = data.get("data") or []
+        if items:
+            url = items[0].get("url", "") or ""
+    except Exception:
+        url = ""
+    if not url:
+        return {"ok": False, "error": f"CogView 未返回图片: {str(data)[:200]}"}
+
+    save_path = str(
+        get_image_dir()
+        / f"cogview_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}.png"
+    )
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            raw = resp.read()
+        if len(raw) < 1000:
+            return {"ok": False, "error": "CogView 图片下载失败（数据过小）"}
+        with open(save_path, "wb") as f:
+            f.write(raw)
+    except Exception as e:
+        return {"ok": False, "error": f"CogView 图片下载失败: {e}"}
+
+    kb = len(raw) // 1024
+    print(f"[CogView] 图片已保存: {save_path} ({kb}KB)")
+    return {
+        "ok": True,
+        "image_path": save_path,
+        "prompt": prompt,
+        "provider": "cogview",
+        "model": model,
+        "size": f"{kb}KB",
+        "message": f"CogView 图片已生成并保存到: {save_path} ({kb}KB)",
+    }
 
 
 # ── 场景池（随机选取，避免重复）──

@@ -1224,14 +1224,15 @@ def get_news_sources(country: str = "", language: str = "", category: str = "") 
 
 
 # ═══════════════════════════════════════════════════
-# 图片生成工具（pollinations.ai，免费无需 API Key）
+# 图片生成工具（在线：智谱 CogView-3-Flash 优先，降级 pollinations.ai）
 # ═══════════════════════════════════════════════════
 
 @register_tool(
     name="generate_image",
     description=(
-        "在线生成图片（pollinations.ai），质量一般、速度慢（10-30秒）。"
-        "仅在 generate_image_comfy 不可用时作为备选。优先使用 generate_image_comfy。"
+        "在线生成图片。配置了智谱大模型 Key 时优先使用 CogView-3-Flash"
+        "（画质好、语义准确、10-20秒）；未配置智谱 Key 时降级到 pollinations.ai 免费出图。"
+        "如果本地 ComfyUI 可用，仍应优先使用 generate_image_comfy（画质与风格控制最好）。"
     ),
     parameters={
         "prompt": {"type": "string", "description": "英文画面描述，如 'a cat sitting on a rainbow, digital art'", "required": True},
@@ -1242,8 +1243,11 @@ def get_news_sources(country: str = "", language: str = "", category: str = "") 
     risk="low"
 )
 def generate_image(prompt: str, width: int = 1024, height: int = 1024, use_simlife_scene: bool = False) -> Dict:
+    """在线出图：CogView-3-Flash（有智谱 Key）优先，降级 pollinations.ai"""
     try:
-        from engine.image_gen import download_image, get_image_dir
+        from engine.image_gen import (
+            download_image, get_image_dir, generate_image_cogview, get_zhipu_api_key,
+        )
         from pathlib import Path
         from datetime import datetime
         import uuid
@@ -1259,20 +1263,53 @@ def generate_image(prompt: str, width: int = 1024, height: int = 1024, use_simli
             except Exception:
                 pass
 
-        filename = f"tool_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}.png"
-        save_path = str(get_image_dir() / filename)
+        # 读取图片生成方式偏好
+        try:
+            from desktop.config import load_config
+            _pref = (load_config().get("image_provider") or "auto").strip().lower()
+        except Exception:
+            _pref = "auto"
 
-        image_path = download_image(prompt, width=width, height=height, save_path=save_path)
-        if image_path:
-            return {
-                "ok": True,
-                "image_path": image_path,
-                "prompt": prompt,
-                "size": f"{width}x{height}",
-                "message": f"图片已生成并保存到: {image_path}"
-            }
-        else:
-            return {"ok": False, "error": "图片生成或下载失败"}
+        def _cogview_size(w: int, h: int) -> str:
+            if w > h * 1.15:
+                return "1344x768"
+            if h > w * 1.15:
+                return "768x1344"
+            return "1024x1024"
+
+        errors = []
+
+        # 1. 智谱 CogView-3-Flash（质量优于 pollinations）
+        if _pref in ("auto", "cogview") and get_zhipu_api_key():
+            try:
+                r = generate_image_cogview(prompt, size=_cogview_size(width, height))
+                if r.get("ok"):
+                    r["size"] = f"{width}x{height}"
+                    return r
+                errors.append(f"CogView：{r.get('error', '未知错误')}")
+            except Exception as e:
+                errors.append(f"CogView：{e}")
+
+        # 2. 降级 pollinations.ai（免费，无需 Key）
+        if _pref in ("auto", "pollinations", "cogview"):
+            try:
+                filename = f"tool_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}.png"
+                save_path = str(get_image_dir() / filename)
+                image_path = download_image(prompt, width=width, height=height, save_path=save_path)
+                if image_path:
+                    return {
+                        "ok": True,
+                        "image_path": image_path,
+                        "prompt": prompt,
+                        "provider": "pollinations",
+                        "size": f"{width}x{height}",
+                        "message": f"图片已生成并保存到: {image_path}",
+                    }
+                errors.append("pollinations：图片生成或下载失败")
+            except Exception as e:
+                errors.append(f"pollinations：{e}")
+
+        return {"ok": False, "error": "；".join(errors) or "图片生成失败"}
     except Exception as e:
         return {"ok": False, "error": str(e)}
 
