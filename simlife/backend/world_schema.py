@@ -302,10 +302,36 @@ def _to_int(value, default: int = 0) -> int:
     return default
 
 
+_STR_NO_STRIP = {"description", "notes", "story_state", "story_progress",
+                 "text", "desc", "summary"}
+
+
+def _strip_trailing_commas(obj, depth: int = 0):
+    """递归清理 LLM 输出里被误吞的尾部逗号（如 "kill," → "kill"）。
+
+    不清理 description 类长文本，避免破坏正常句子。
+    """
+    if depth > 6:
+        return obj
+    if isinstance(obj, dict):
+        out = {}
+        for k, v in obj.items():
+            nk = k.rstrip(",").strip() if isinstance(k, str) else k
+            if isinstance(v, str) and nk not in _STR_NO_STRIP:
+                out[nk] = v.rstrip(",").strip() if v.endswith(",") and len(v) < 80 else v
+            else:
+                out[nk] = _strip_trailing_commas(v, depth + 1)
+        return out
+    if isinstance(obj, list):
+        return [_strip_trailing_commas(v, depth + 1) for v in obj]
+    return obj
+
+
 def sanitize_region(region: Dict) -> Dict:
     """清洗区域数据为标准结构"""
     if not isinstance(region, dict):
         region = {}
+    region = _strip_trailing_commas(region)
     # 旧数据兼容：features → key_locations（问题11）
     if "features" in region and not region.get("key_locations"):
         region["key_locations"] = region.pop("features")

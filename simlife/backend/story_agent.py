@@ -85,6 +85,10 @@ class StoryAgent:
                         region_ctx = self._build_region_context(current_region, ws)
                 else:
                     regions = ws.get("geography", {}).get("regions", [])
+                    if not regions:
+                        # 新版世界设定用 geography.grid 结构存放区域
+                        grid = ws.get("geography", {}).get("grid") or {}
+                        regions = grid.get("main_regions") or grid.get("regions") or []
                     if regions:
                         names = [r.get("name", "") for r in regions[:6] if isinstance(r, dict)]
                         region_ctx = f"已知区域：{'、'.join(names)}"

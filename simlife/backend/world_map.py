@@ -989,13 +989,29 @@ class MapGenerator:
             if _sr.x is not None and _sr.y is not None:
                 origin = (_sr.x, _sr.y)
 
-        def next_free_cell():
-            """取离出生点最远的空闲格子（Chebyshev距离），保证BOSS领地分布在地图边缘"""
+        def _adj_count(c):
+            """该格子已占用的四邻数量，用于优先选择与已有区域连通的格子"""
+            return sum(1 for d in ((1, 0), (-1, 0), (0, 1), (0, -1))
+                       if (c[0] + d[0], c[1] + d[1]) in occupied)
+
+        def next_free_cell(anchor=None):
+            """取空闲格子。anchor 非空时优先选与 anchor 相邻的格子，
+            保证同一 BOSS 的「铺垫→势力→对峙」三个阶段连成一条可达链路；
+            否则取离出生点最远且与已有区域连通的格子，保证BOSS领地既远又走得到。"""
             free = [(x, y) for y in range(wm.grid_size) for x in range(wm.grid_size)
                     if (x, y) not in occupied]
             if not free:
                 return None
-            cell = max(free, key=lambda c: (max(abs(c[0] - origin[0]), abs(c[1] - origin[1])),
+            if anchor is not None:
+                adj = [c for c in free
+                       if abs(c[0] - anchor[0]) + abs(c[1] - anchor[1]) == 1]
+                if adj:
+                    cell = max(adj, key=lambda c: (max(abs(c[0] - origin[0]), abs(c[1] - origin[1])),
+                                                   random.random()))
+                    occupied.add(cell)
+                    return cell
+            cell = max(free, key=lambda c: (_adj_count(c) > 0,
+                                            max(abs(c[0] - origin[0]), abs(c[1] - origin[1])),
                                             random.random()))
             occupied.add(cell)
             return cell
@@ -1021,11 +1037,14 @@ class MapGenerator:
             type_name = boss.get("identity") or ""
             desc = boss.get("description") or ""
 
+            anchor = None
             for idx, terr_name in enumerate(territories):
-                cell = next_free_cell()
+                cell = next_free_cell(anchor)
                 if cell is None:
                     break
                 x, y = cell
+                if anchor is None:
+                    anchor = (x, y)
                 is_final = (idx == len(territories) - 1)
                 stage = "对峙" if is_final else ("势力" if idx == 1 else "铺垫")
                 rtype = "boss_lair" if is_final else "wild"

@@ -362,6 +362,43 @@ def save_region(world_id: str, region: Dict) -> str:
         region = world_schema.sanitize_region(region)
     except Exception:
         pass
+    # 阵营 id 归一化：LLM 生成区域时常自造阵营拼写（同一个势力出现
+    # wulinmeng/wulin_meng/wu_lin_meng 等多套 id），会让阵营系统找不到
+    # 对应势力。这里按世界设定的标准阵营做一次归一化，未识别的丢弃，
+    # 由后续 ensure_region_completeness / controller 兜底。
+    try:
+        _ws = load_world_setting(world_id) or {}
+        _facs = [f for f in (_ws.get("factions") or []) if isinstance(f, dict)]
+        if _facs:
+            _alias = {}
+            for _f in _facs:
+                _fid = str(_f.get("id") or "").strip()
+                _fnm = str(_f.get("name") or "").strip()
+                if not _fid:
+                    continue
+                _alias[_fid] = _fid
+                _alias[_fid.replace("_", "")] = _fid
+                _alias[_fid.lower()] = _fid
+                if _fnm:
+                    _alias[_fnm] = _fid
+            _new_facs = []
+            for _x in (region.get("factions") or []):
+                if not isinstance(_x, str):
+                    _new_facs.append(_x)
+                    continue
+                _k = _x.strip().rstrip(",")
+                _nid = _alias.get(_k) or _alias.get(_k.replace("_", "")) or _alias.get(_k.lower())
+                if _nid and _nid not in _new_facs:
+                    _new_facs.append(_nid)
+            region["factions"] = _new_facs
+            for _npc in (region.get("npcs") or []):
+                if isinstance(_npc, dict) and _npc.get("faction_id"):
+                    _k = str(_npc["faction_id"]).strip().rstrip(",")
+                    _nid = (_alias.get(_k) or _alias.get(_k.replace("_", ""))
+                            or _alias.get(_k.lower()))
+                    _npc["faction_id"] = _nid or ""
+    except Exception:
+        pass
     region_id = region.get("id") or _slugify(region.get("name", ""))
     region["id"] = region_id
     region_dir = get_region_dir(world_id)
