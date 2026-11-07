@@ -908,6 +908,18 @@ class StoryAgent:
             "tavern", "quest", "notice", "talk", "ask", "chat", "rumor",
         ])
 
+        # ── 反派代理：由独立裁判决定反派人物/势力本轮想什么、会做什么 ──
+        # 只注入结构化决策，正文仍由本 Agent 统一叙述，避免两个 LLM 各写一套剧情。
+        villain_ctx = ""
+        try:
+            from simlife.backend.villain_agent import build_directive_block
+            villain_ctx = build_directive_block(
+                state, self.llm, action=action_desc,
+                world_setting=state.get("world_setting"),
+            )
+        except Exception as _e:
+            print(f"[StoryAgent] 反派代理上下文构建失败: {_e}")
+
         prompt = f"""你是死亡模式人生模拟器的叙事Agent。角色做出了行动，请生成结果叙事。
 
 【世界观】
@@ -918,6 +930,7 @@ class StoryAgent:
 
 {history_ctx}
 {hooks_ctx}{defeated_ctx}{alive_npc_ctx}{npc_death_ctx}{plot_ctx}{summary_ctx}
+{villain_ctx}
 【当前场景】
 当前地点：{current_location or '未知'}
 场景描述：{current_scene or '（无特定场景，参考最近行动记录）'}
@@ -964,6 +977,12 @@ class StoryAgent:
     - new_locations: ["地点名称1", "地点名称2"]（本次行动**首次发现**的可探索地点；不填原有地点；谨慎使用：每次最多 2 个；无新地点时填[]或null）
     如果当前行动没有推进区域剧情，region_story_updates 填 null。
 21. 【子场景切换·可选】当行动是"进入当前区域内某个剧情明确的具体地点"（如跳入井里、钻进地窖、进入钟楼、下到地牢，且该地点在【最近行动记录】或【剧情线】中已有铺垫）时，应在 enter_sub_scene 中返回：{{"name": "子场景名（如 雾谷前哨站·井底）", "scene_description": "该子场景的简短描述（环境、光线、氛围，2-3句）"}}。系统会同步更新当前地点，后续行动与战斗都会发生在这个子场景内。当行动是"离开该子场景"（如爬出井、回到地面、离开地窖）时，返回 exit_sub_scene: true，系统会退回上一地点。其余普通行动 enter_sub_scene 填 null、exit_sub_scene 填 null。
+22. 【反派代理·最高优先】如果上方出现【势力通缉面板】或【反派动向·必须遵守】，叙事必须以此为准：
+    - 反派只执行"本轮行动"给出的行为，不得自行加码、降智、临时改主意或凭空翻盘；
+    - 反派只能使用"会透露"的信息，绝不能让反派识破"仍隐瞒"的玩家秘密；
+    - 敌对势力出现时，不得再把他们写成友善或中立，也不得让他们轻易放过玩家；
+    - 如果反派决定"隐忍/试探/交易"，不能直接写成翻脸开战或追杀；
+    - 叙事不得自行宣布击杀、擒获、夺走玩家物品，这些必须由战斗/规则系统判定。
 
 【剧情指引系统·重要】
 当角色的行动符合以下情况之一时，应生成 quest_offers（剧情指引/推荐路线）：

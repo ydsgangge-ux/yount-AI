@@ -32,6 +32,7 @@ from simlife.backend.dungeon_agent import DungeonAgent, Dungeon
 from simlife.backend.region_agent import RegionAgent
 from simlife.backend.party_agent import PartyAgent, PartyMember
 from simlife.backend.ending_system import generate_hidden_ending, HiddenEnding
+from simlife.backend import villain_agent
 
 
 # 可刷新小怪关键词：只有命中这些"特别普通"的怪，死后才会重新刷出；
@@ -2170,6 +2171,26 @@ class DeathModeEngine:
             narrative = agent_result.get("narrative", "")
             outcome_type = agent_result.get("outcome_type", "nothing")
             next_tension = agent_result.get("next_tension", "medium")
+            # 反派代理可能改了势力/NPC关系：把 state 里的改动回灌到内存对象，
+            # 否则下一次 _save 会用旧对象覆盖掉。
+            if (state.get("villain_agent", {}).get("runtime", {}).get("npc_dirty")
+                    and self.npc_system and state.get("npc_system")):
+                self.npc_system = NPCSystem.from_dict(state["npc_system"])
+                state["villain_agent"]["runtime"].pop("npc_dirty", None)
+
+        # 3.05 反派代理·势力追杀：敌对势力按通缉等级派人找上门（硬性判定，不依赖叙事）
+        if not _region_moved and action_type != "rest":
+            try:
+                _pursuit = villain_agent.maybe_spawn_pursuit(state, state.get("world_setting"))
+                if _pursuit:
+                    _spotted = agent_result.setdefault("spotted_enemies", [])
+                    if isinstance(_spotted, list):
+                        _spotted.extend(_pursuit["hunters"])
+                    narrative = (narrative + "\n\n" + _pursuit["narrative"]).strip()
+                    outcome_type = "combat"
+                    agent_result["outcome_type"] = "combat"
+            except Exception as _e:
+                print(f"[VillainAgent] 追杀触发失败: {_e}")
 
         # 3.1 子场景切换：进入/离开当前区域内的具体地点（如井底）。
         # 在战斗触发前应用，确保随后的叙事与战斗都发生在子场景内。
@@ -3489,6 +3510,7 @@ class DeathModeEngine:
             return []
 
         killed_npc_names = []
+        _killed_targets = []
         for enemy_name in defeated_enemy_names:
             if not enemy_name:
                 continue
@@ -3514,6 +3536,7 @@ class DeathModeEngine:
             if _target:
                 self.npc_system.kill_npc(_target.npc_id, f"被{killer}击杀", killer=killer)
                 killed_npc_names.append(_target.name)
+                _killed_targets.append(_target)
                 try:
                     from simlife.backend.quest_system import QuestSystem
                     QuestSystem.on_npc_killed(state, _target.name)
@@ -3525,6 +3548,18 @@ class DeathModeEngine:
         if killed_npc_names:
             state["npc_system"] = self.npc_system.to_dict()
             state["npc_death_records"] = self.npc_system.death_records
+            # 反派代理·势力联动：杀死有势力的NPC → 整个势力敌对/通缉/追杀死线
+            for _victim in _killed_targets:
+                try:
+                    villain_agent.on_npc_killed(
+                        state, _victim, killer=killer,
+                        world_setting=state.get("world_setting"),
+                    )
+                except Exception as e:
+                    print(f"[VillainAgent] 势力联动失败: {e}")
+            # 关系/恐惧改动写在 state 字典里，回灌到内存对象，避免下次保存被覆盖
+            if _killed_targets:
+                self.npc_system = NPCSystem.from_dict(state["npc_system"])
             print(f"[DeathMode] NPC死亡记录: {', '.join(killed_npc_names)}（凶手：{killer}）")
         return killed_npc_names
 
