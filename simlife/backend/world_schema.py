@@ -25,6 +25,7 @@ REGION_SCHEMA = {
     "name": "",          # 区域名
     "description": "",   # 地理/环境描述
     "climate": "",       # 气候
+    "danger_level": 1,   # 危险等级 0-5（与 grid.main_regions 保持一致，供刷怪/叙事读取）
     "key_locations": [], # 关键地点（数组）
     "dangers": [],       # 本区危险/怪物概述（数组或对象数组，供叙事用）
     "monsters": [],      # 本区怪物战斗数据（MONSTER_SCHEMA 数组，供战斗系统用）
@@ -205,8 +206,8 @@ def _normalize_list(value, item_schema=None) -> list:
     for v in value:
         if isinstance(v, dict):
             out.append(_apply_schema(v, item_schema))
-        elif v is not None:
-            out.append(v)
+        # 指定了 item_schema 的数组元素必须是对对象；LLM 偶发塞入裸字符串（如 "无"），
+        # 留着会让下游 for x in list: x.get(...) 直接抛 'str' object has no attribute 'get'
     return out
 
 
@@ -336,7 +337,21 @@ def sanitize_region(region: Dict) -> Dict:
     if "features" in region and not region.get("key_locations"):
         region["key_locations"] = region.pop("features")
     region = _apply_schema(region, REGION_SCHEMA)
+    # region_type 不在 REGION_SCHEMA 里，会被归到 extensions；而城镇 NPC 兜底、
+    # 野区/BOSS 领地判定都要用它。这里统一映射为 biome 并保留 region_type 顶层字段。
+    _ext = region.get("extensions")
+    _rtype = ""
+    if isinstance(_ext, dict):
+        _rtype = str(_ext.get("region_type") or "").strip()
+        _ext.pop("region_type", None)
+        if not _ext:
+            region.pop("extensions", None)
+    if _rtype:
+        if not str(region.get("biome") or "").strip():
+            region["biome"] = _rtype
+        region["region_type"] = _rtype
     region["key_locations"] = _normalize_list(region.get("key_locations"))
+    region["danger_level"] = max(0, min(5, _to_int(region.get("danger_level"), 1)))
     region["dangers"] = _normalize_list(region.get("dangers"))
     region["monsters"] = _normalize_list(region.get("monsters"), MONSTER_SCHEMA)
     region["monsters"] = [sanitize_monster(m) for m in region.get("monsters", [])]
@@ -896,6 +911,64 @@ def sanitize_world_boss(boss: Dict) -> Dict:
     boss["can_surrender"] = bool(boss.get("can_surrender", True))
     boss["can_join"] = bool(boss.get("can_join", True))
     return boss
+
+
+def derive_relations_from_bosses(setting: Dict, max_lines: int = WORLD_BOSS_MAX) -> tuple:
+    """从 dangers.world_bosses 派生跨区域剧情线（storylines）与人物行踪（characters）。
+
+    世界 BOSS 天生就是"跨区域主线"：每个 BOSS 有 2-3 块领地（由地图生成器按固定
+    规则铺成 worldboss 区域），这里把领地串成一条剧情线，并挑一名麾下作为代言人，
+    使 LLM 不生成 relations 时区域叙事依然有主线与人物可讲。
+    返回 (storylines, characters)；无 BOSS 时返回空列表。
+    """
+    setting = setting if isinstance(setting, dict) else {}
+    dangers = setting.get("dangers") if isinstance(setting.get("dangers"), dict) else {}
+    bosses = [b for b in (dangers.get("world_bosses") or []) if isinstance(b, dict)]
+    if not bosses:
+        return [], []
+
+    try:
+        from simlife.backend.world_map import world_boss_region_ids
+    except Exception:
+        world_boss_region_ids = None
+
+    storylines, characters = [], []
+    for i, boss in enumerate(bosses[:max_lines], 1):
+        name = str(boss.get("name") or f"世界之敌{i}")
+        if world_boss_region_ids:
+            boss_id, region_ids = world_boss_region_ids(boss)
+        else:
+            boss_id, region_ids = f"world_enemy_{i}", []
+        identity = str(boss.get("identity") or "").strip()
+        desc = str(boss.get("description") or "").strip()
+        storyline_desc = "；".join(x for x in (identity, desc) if x)[:160] \
+            or f"{name}正在本世界扩张势力，其领地是这条主线的三个阶段。"
+
+        storylines.append({
+            "id": f"story_{i}",
+            "name": name,
+            "regions": region_ids,
+            "boss_id": boss_id,
+            "description": storyline_desc,
+            "progress": 0,
+            "stage": "序章",
+        })
+
+        agents = [str(x) for x in (boss.get("subordinates") or []) if x] \
+            + [str(x) for x in (boss.get("elites") or []) if x] \
+            + [str(x) for x in (boss.get("minions") or []) if x]
+        if agents:
+            characters.append({
+                "id": f"char_{i}",
+                "name": agents[0],
+                "role": f"{name}麾下",
+                "current_region": region_ids[-1] if region_ids else "",
+                "storyline": f"story_{i}",
+                "description": f"{name}的麾下，游走于其领地之间，是这条主线的代理人。",
+                "faction_id": "",
+            })
+
+    return storylines, characters
 
 
 def build_world_boss_prompt_schema() -> str:

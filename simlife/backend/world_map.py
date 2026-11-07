@@ -32,6 +32,21 @@ def _to_int(value, default: int = 0) -> int:
     return default
 
 
+def world_boss_region_ids(boss: Dict) -> Tuple[str, List[str]]:
+    """返回世界 BOSS 的 (boss_id, 领地区域id列表)。
+
+    命名规则与 MapGenerator._generate_world_boss_territories 保持一致，
+    供剧情线（relations.json storylines）在不重新生成地图的情况下引用 BOSS 领地。
+    """
+    name = str((boss or {}).get("name") or "世界之敌")
+    boss_id = name.lower().replace(" ", "_").replace("·", "_").strip("_") or "world_enemy"
+    territories = [t for t in (boss or {}).get("territories", []) if t][:3]
+    while len(territories) < 2:
+        territories.append(f"{name}领地")
+    territories = territories[:3]
+    return boss_id, [f"{boss_id}_t{i}" for i in range(len(territories))]
+
+
 class WorldRegion:
     """单个区域（方格坐标版）"""
 
@@ -1016,13 +1031,15 @@ class MapGenerator:
             occupied.add(cell)
             return cell
 
+        # 已存在的区域名：LLM 常把 BOSS 领地直接写成主区域的名字（如"长安城""武当山"），
+        # 两张同名区域会让玩家在地图和叙事里分不清，冲突时改用「BOSS名·领地名」。
+        existing_names = {r.name for r in wm.regions.values()}
+
         for boss in bosses:
             if not isinstance(boss, dict):
                 continue
             boss_name = boss.get("name") or "世界之敌"
-            boss_id = boss_name.lower().replace(" ", "_").replace("·", "_").strip("_")
-            if not boss_id:
-                boss_id = "world_enemy"
+            boss_id, boss_region_ids = world_boss_region_ids(boss)
 
             # 领地区域名：优先用 boss.territories，补齐到 2-3 个
             territories = [t for t in boss.get("territories", []) if t]
@@ -1030,6 +1047,7 @@ class MapGenerator:
             while len(territories) < 2:
                 territories.append(f"{boss_name}领地")
             territories = territories[:3]
+            boss_region_ids = boss_region_ids[:len(territories)]
 
             minions = boss.get("minions", []) or []
             elites = boss.get("elites", []) or []
@@ -1050,9 +1068,22 @@ class MapGenerator:
                 rtype = "boss_lair" if is_final else "wild"
                 danger = 5 if is_final else (4 if idx == 1 else 3)
 
+                # 领地名去重（见上方 existing_names 说明）
+                uname = terr_name
+                if uname in existing_names:
+                    uname = f"{boss_name}·{terr_name}"
+                if uname in existing_names:
+                    uname = f"{boss_name}·{terr_name}（{stage}）"
+                _seq = 2
+                _base_uname = uname
+                while uname in existing_names:
+                    uname = f"{_base_uname}{_seq}"
+                    _seq += 1
+                existing_names.add(uname)
+
                 region = WorldRegion(
-                    region_id=f"{boss_id}_t{idx}",
-                    name=terr_name,
+                    region_id=boss_region_ids[idx] if idx < len(boss_region_ids) else f"{boss_id}_t{idx}",
+                    name=uname,
                     description=f"{boss_name}的领地之一。「{desc}」" if desc else f"{boss_name}的领地之一。",
                     danger_level=danger,
                     region_type=rtype,

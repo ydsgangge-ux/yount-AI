@@ -787,8 +787,13 @@ def migrate_world_to_region_files(world_id: str) -> dict:
         if linked:
             faction_presence[fid] = linked
     relations["faction_presence"] = faction_presence
-    relations["storylines"] = []
-    relations["characters"] = []
+    # 主线剧情/人物行踪：从世界 BOSS 派生，避免迁移后 relations 里永远是空列表
+    try:
+        from simlife.backend import world_schema
+        relations["storylines"], relations["characters"] = world_schema.derive_relations_from_bosses(setting)
+    except Exception:
+        relations["storylines"] = []
+        relations["characters"] = []
     save_relations(world_id, relations)
     result["relations_built"] = True
 

@@ -15,6 +15,13 @@ sys.path.insert(0, str(_PROJECT_ROOT))
 
 from engine.llm_client import create_client
 
+# ── 世界观生成超时（秒）──
+# 部分模型（如 glm-5.3-flash）强制开启思考且思考链很长，一次性输出整份 8000 token
+# 的世界设定很容易超过 llm_client 默认的 90 秒 → 被判超时、生成失败。
+# 主设定给足 5 分钟，城镇批量命名/区域细化等辅助调用给 3 分钟。
+_WORLD_GEN_TIMEOUT = 300
+_WORLD_AUX_TIMEOUT = 180
+
 
 def _strip_controls_json(s: str) -> str:
     """清理 JSON 中的控制字符（保持引号内语义）"""
@@ -472,6 +479,125 @@ def _default_world_boss(world_type: str, index: int) -> dict:
     }
 
 
+def _slug_region_id(raw) -> str:
+    """把 LLM 给的 region_id 清洗成合法 slug（去尾部逗号/空白/非法字符）。
+    返回 "" 表示无法救回（调用方用序号兜底）。"""
+    import re
+    s = str(raw or "").strip()
+    # 含中文的 id（如"坏ID"）承载不了语义，剩下的英文字母会变成无意义碎片 → 交给序号兜底
+    if re.search(r"[\u4e00-\u9fff]", s):
+        return ""
+    s = s.strip(",;:，；。、").strip()
+    s = s.replace("-", "_").replace(" ", "_").lower()
+    s = re.sub(r"[^a-z0-9_]", "", s)
+    s = re.sub(r"_+", "_", s).strip("_")
+    if not s:
+        return ""
+    if not s[0].isalpha():
+        s = f"region_{s}"
+    return s
+
+
+def _sanitize_region_ids(setting: dict) -> None:
+    """清洗 grid.main_regions / geography.regions 的 region_id。
+
+    LLM 输出的 region_id 常带尾部逗号、空格、中文或重复（如 `changping_town,`），
+    直接落盘会污染区域文件名、存档 key 与 connections。这里统一 slug 化并去重；
+    中文/空 id 用序号兜底，避免多个区域都落到同一个 `region.json` 互相覆盖。
+    """
+    geo = setting.get("geography")
+    if not isinstance(geo, dict):
+        return
+
+    grid = geo.get("grid")
+    arr = grid.get("main_regions") if isinstance(grid, dict) else None
+    if isinstance(arr, list):
+        used = set()
+        for i, r in enumerate(arr, 1):
+            if not isinstance(r, dict):
+                continue
+            rid = _slug_region_id(r.get("region_id") or r.get("id") or "")
+            if not rid:
+                rid = f"region_{i}"
+            base = rid
+            n = 2
+            while rid in used:
+                rid = f"{base}_{n}"
+                n += 1
+            used.add(rid)
+            r["region_id"] = rid
+
+    regions = geo.get("regions")
+    if isinstance(regions, list):
+        used = set()
+        for i, r in enumerate(regions, 1):
+            if not isinstance(r, dict):
+                continue
+            rid = _slug_region_id(r.get("region_id") or r.get("id") or "")
+            if not rid:
+                rid = f"extra_region_{i}"
+            base = rid
+            n = 2
+            while rid in used:
+                rid = f"{base}_{n}"
+                n += 1
+            used.add(rid)
+            r["id"] = rid
+            if "region_id" in r:
+                r["region_id"] = rid
+
+
+_VALID_REGION_TYPES = ("town", "wild", "dungeon", "boss_lair", "secret",
+                       "mixed_city", "race_capital")
+
+_REGION_TYPE_ALIASES = {
+    "city": "town", "village": "town", "settlement": "town", "capital": "mixed_city",
+    "wilderness": "wild", "forest": "wild", "desert": "wild", "mountain": "wild",
+    "plain": "wild", "swamp": "wild", "region": "wild",
+    "ruin": "dungeon", "ruins": "dungeon", "cave": "dungeon",
+    "secret": "secret", "lair": "boss_lair", "boss": "boss_lair",
+}
+
+
+def _normalize_region_type(raw, name: str = "") -> str:
+    """把 LLM 给的区域类型统一成标准枚举（town/wild/dungeon/boss_lair/secret/...）。
+
+    LLM 常写中文或自由描述（"城镇""险地""门派圣地""大漠"）。这些值直接进地图会让
+    城镇被当成野区（刷怪、没有城镇交互），所以必须映射成标准类型。
+    """
+    s = str(raw or "").strip().lower()
+    if s in _VALID_REGION_TYPES:
+        return s
+    if s in _REGION_TYPE_ALIASES:
+        return _REGION_TYPE_ALIASES[s]
+    blob = f"{raw or ''} {name or ''}"
+    # 先判地下/秘境，避免"xx古城遗址"被当成城镇
+    if any(k in blob for k in ("遗迹", "地宫", "古墓", "洞窟", "墓", "秘境", "地牢")):
+        return "dungeon"
+    if any(k in blob for k in ("禁地", "秘地")):
+        return "secret"
+    if any(k in blob for k in ("王城", "皇城", "都城", "主城", "圣城")):
+        return "mixed_city"
+    if any(k in blob for k in ("城", "镇", "村", "集", "驿", "铺", "庄", "港", "市", "渡", "关")):
+        return "town"
+    return "wild"
+
+
+def _normalize_grid_region_types(setting: dict) -> None:
+    """清洗 grid.main_regions 的 region_type，并同步 biome（两处都供地图/战斗读取）"""
+    geo = setting.get("geography")
+    grid = geo.get("grid") if isinstance(geo, dict) else None
+    arr = grid.get("main_regions") if isinstance(grid, dict) else None
+    if not isinstance(arr, list):
+        return
+    for r in arr:
+        if not isinstance(r, dict):
+            continue
+        r["region_type"] = _normalize_region_type(r.get("region_type"), r.get("name", ""))
+        if not str(r.get("biome") or "").strip():
+            r["biome"] = r["region_type"]
+
+
 def _build_grid_main_regions(setting: dict) -> bool:
     """确保 world_setting.geography.grid.main_regions 存在（预设主要区域坐标）。
 
@@ -517,21 +643,173 @@ def _build_grid_main_regions(setting: dict) -> bool:
     return True
 
 
-def _alloc_grid_coords(occupied: set, need: int, size: int = 10) -> list:
-    """以网格中心为原点、按曼哈顿距离由近及远返回 `need` 个空闲坐标 (x, y)。
-    自动跳过已占用坐标（已有区域/BOSS 领地），避免地图重叠。
+def _grid_neighbors(x: int, y: int, size: int) -> list:
+    """四方向相邻坐标（限制在地图范围内）"""
+    return [(nx, ny) for nx, ny in ((x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1))
+            if 0 <= nx < size and 0 <= ny < size]
+
+
+def _grid_components(coords: set, size: int) -> list:
+    """把坐标集合按四邻接拆成连通分量，返回 [[(x, y), ...], ...]"""
+    remain = set(coords)
+    comps = []
+    while remain:
+        seed = remain.pop()
+        comp = {seed}
+        stack = [seed]
+        while stack:
+            cx, cy = stack.pop()
+            for nb in _grid_neighbors(cx, cy, size):
+                if nb in remain:
+                    remain.discard(nb)
+                    comp.add(nb)
+                    stack.append(nb)
+        comps.append(comp)
+    return comps
+
+
+def _alloc_grid_coords(occupied: set, need: int, size: int = 10,
+                       anchor: Optional[tuple] = None) -> list:
+    """从已有区域向外 BFS 扩张，返回 `need` 个空闲坐标 (x, y)。
+
+    与旧实现（固定从地图中心由近及远铺开）的关键差别：
+    - 新坐标必须与已有区域四邻接、逐层向外扩 → 新城镇贴着旧区域长，
+      不会在地图中央挤成一团、也不会把出生点孤立成孤岛；
+    - anchor（通常是出生城镇）所在连通块优先作为扩张起点；
+    - 已有区域为空时（世界首个区域）才退回"从中心由近及远"。
     """
-    cx = cy = size // 2
     res = []
-    for dist in range(0, size * 2):
+    if need <= 0:
+        return res
+    occupied = {c for c in occupied if 0 <= c[0] < size and 0 <= c[1] < size}
+    if not occupied:
+        cx = cy = size // 2
+        for dist in range(0, size * 2):
+            for x in range(size):
+                for y in range(size):
+                    if abs(x - cx) + abs(y - cy) == dist and (x, y) not in occupied:
+                        res.append((x, y))
+                        occupied.add((x, y))
+                        if len(res) >= need:
+                            return res
+        return res
+
+    anchor_pt = tuple(anchor) if anchor and tuple(anchor) in occupied else None
+    comps = _grid_components(occupied, size)
+    start_comp = None
+    if anchor_pt:
+        for c in comps:
+            if anchor_pt in c:
+                start_comp = c
+                break
+    if start_comp is None:
+        start_comp = max(comps, key=len)
+
+    seen = set(occupied)
+    queue = [anchor_pt] if anchor_pt else []
+    queue += [c for c in sorted(start_comp) if c not in queue]
+    qi = 0
+    while qi < len(queue) and len(res) < need:
+        cx, cy = queue[qi]
+        qi += 1
+        for nb in _grid_neighbors(cx, cy, size):
+            if nb in seen:
+                continue
+            seen.add(nb)
+            res.append(nb)
+            queue.append(nb)
+            if len(res) >= need:
+                return res
+    # 主连通块周边已铺满（地图基本占满）→ 全图扫描补足剩余名额
+    for y in range(size):
         for x in range(size):
-            for y in range(size):
-                if abs(x - cx) + abs(y - cy) == dist and (x, y) not in occupied:
-                    res.append((x, y))
-                    occupied.add((x, y))
-                    if len(res) >= need:
-                        return res
+            if len(res) >= need:
+                return res
+            if (x, y) not in seen and (x, y) not in res:
+                res.append((x, y))
     return res
+
+
+def _ensure_grid_connectivity(main: list, size: int = 10, max_bridges: int = 30) -> int:
+    """校验所有主区域在方格图上是否四邻接连通。
+
+    对互不相连的连通块，沿曼哈顿最短方向逐格铺"驿站"桥接城镇，
+    直至全部区域连成一片（含出生点的连通块作为主块）。
+    返回新增的桥接区域数量；这些区域随后会被 _name_town_skeleton 起名。
+    """
+    coords = {}
+    for r in main:
+        if isinstance(r, dict):
+            try:
+                coords[(int(r.get("x", 0)), int(r.get("y", 0)))] = r
+            except (TypeError, ValueError):
+                continue
+    if len(coords) <= 1:
+        return 0
+
+    existed_ids = {r.get("region_id") for r in main if isinstance(r, dict)}
+    added = 0
+    bridge_no = 0
+    for _ in range(max_bridges):
+        comps = _grid_components(set(coords), size)
+        if len(comps) <= 1:
+            break
+        anchor_comp = max(comps, key=len)
+        for c in comps:
+            if any(coords[p].get("is_start") for p in c):
+                anchor_comp = c
+                break
+        others = [c for c in comps if c != anchor_comp and len(c) > 0]
+        if not others:
+            break
+        other = min(others, key=len)
+        # 找两块之间最接近的一对格子作为桥接端点
+        best = None
+        for a in other:
+            for b in anchor_comp:
+                d = abs(a[0] - b[0]) + abs(a[1] - b[1])
+                if best is None or d < best[0]:
+                    best = (d, a, b)
+        if best is None:
+            break
+        _, a, b = best
+        cur = a
+        step = 0
+        while abs(cur[0] - b[0]) + abs(cur[1] - b[1]) > 1 and step < size * 2:
+            dx = (b[0] > cur[0]) - (b[0] < cur[0])
+            dy = (b[1] > cur[1]) - (b[1] < cur[1])
+            if abs(b[0] - cur[0]) >= abs(b[1] - cur[1]) and dx:
+                nxt = (cur[0] + dx, cur[1])
+            elif dy:
+                nxt = (cur[0], cur[1] + dy)
+            else:
+                break
+            if not (0 <= nxt[0] < size and 0 <= nxt[1] < size):
+                break
+            if nxt not in coords:
+                bridge_no += 1
+                rid = f"small_town_b{bridge_no}"
+                while rid in existed_ids:
+                    bridge_no += 1
+                    rid = f"small_town_b{bridge_no}"
+                bridge = {
+                    "region_id": rid,
+                    "name": f"驿道{bridge_no}",
+                    "x": nxt[0],
+                    "y": nxt[1],
+                    "region_type": "town",
+                    "danger_level": 0,
+                    "description": "",
+                    "is_start": False,
+                    "is_main_quest": False,
+                }
+                main.append(bridge)
+                coords[nxt] = bridge
+                existed_ids.add(rid)
+                added += 1
+            cur = nxt
+            step += 1
+    return added
 
 
 def _ensure_town_skeleton(setting: dict) -> bool:
@@ -551,12 +829,21 @@ def _ensure_town_skeleton(setting: dict) -> bool:
         main = []
         grid["main_regions"] = main
     grid["size"] = 10
+    size = 10
 
-    # 已占用坐标
-    occupied = set()
+    # 坐标规范化：LLM 可能给出越界坐标（x/y 超出 0-9）或缺坐标/两区域同格。
+    # 越界区域在方格图上看不见也走不到，重叠区域会互相遮挡，这里统一重新落位。
+    used = set()
+    relocate = []
     for r in main:
-        if isinstance(r, dict) and r.get("x") is not None and r.get("y") is not None:
-            occupied.add((_to_int(r.get("x"), 0), _to_int(r.get("y"), 0)))
+        if not isinstance(r, dict):
+            continue
+        x, y = _to_int(r.get("x"), -1), _to_int(r.get("y"), -1)
+        if 0 <= x < size and 0 <= y < size and (x, y) not in used:
+            used.add((x, y))
+            r["x"], r["y"] = x, y
+        else:
+            relocate.append(r)
 
     # 种族数 → 种族主城数量（有几族就几座；至少 1，最多 6）
     races = [r for r in setting.get("races", []) or [] if isinstance(r, dict)]
@@ -566,7 +853,24 @@ def _ensure_town_skeleton(setting: dict) -> bool:
     now_towns = sum(1 for r in main if isinstance(r, dict) and r.get("region_type") == "town")
     n_towns = max(0, 10 - now_towns)  # 补足 10 座小镇
 
-    coords = _alloc_grid_coords(occupied, n_mixed + n_races + n_towns)
+    # 扩张锚点：优先出生点，其次最靠近原点的已有区域
+    anchor = None
+    for r in main:
+        if isinstance(r, dict) and r.get("is_start") and (r.get("x"), r.get("y")) in used:
+            anchor = (r["x"], r["y"])
+            break
+    if anchor is None and used:
+        anchor = min(used, key=lambda c: (c[0] ** 2 + c[1] ** 2))
+
+    coords = _alloc_grid_coords(used, len(relocate) + n_mixed + n_races + n_towns,
+                                size=size, anchor=anchor)
+    idx = 0
+    for r in relocate:
+        if idx >= len(coords):
+            break
+        r["x"], r["y"] = coords[idx]
+        used.add(coords[idx])
+        idx += 1
 
     def _mk(cid, name, rtype, x, y, race=None):
         return {
@@ -582,12 +886,15 @@ def _ensure_town_skeleton(setting: dict) -> bool:
             "capital_race": race,
         }
 
-    idx = 0
     new_items = []
     for i in range(1, n_mixed + 1):
+        if idx >= len(coords):
+            break
         x, y = coords[idx]; idx += 1
         new_items.append(_mk(f"mixed_city_{i}", f"大都城{i}", "mixed_city", x, y))
     for i, race in enumerate(races[:n_races], 1):
+        if idx >= len(coords):
+            break
         x, y = coords[idx]; idx += 1
         rname = race.get("name", f"种族{i}")
         new_items.append(_mk(
@@ -595,16 +902,21 @@ def _ensure_town_skeleton(setting: dict) -> bool:
             "race_capital", x, y, race=rname,
         ))
     for i in range(1, n_towns + 1):
+        if idx >= len(coords):
+            break
         x, y = coords[idx]; idx += 1
         new_items.append(_mk(f"small_town_{i}", f"村镇{i}", "town", x, y))
 
     existing_ids = {r.get("region_id") for r in main if isinstance(r, dict) and r.get("region_id")}
     added = 0
     for it in new_items:
-        if it["region_id"] not in existing_ids:
-            main.append(it)
-            existing_ids.add(it["region_id"])
-            added += 1
+        # 重定位后的坐标占位也要跳过，避免与已有区域同格
+        if (it["x"], it["y"]) in used or it["region_id"] in existing_ids:
+            continue
+        used.add((it["x"], it["y"]))
+        main.append(it)
+        existing_ids.add(it["region_id"])
+        added += 1
 
     # 出生点：全图无 is_start 时，取最靠近 (0,0) 的城镇作为起点
     if not any(isinstance(r, dict) and r.get("is_start") for r in main):
@@ -614,6 +926,14 @@ def _ensure_town_skeleton(setting: dict) -> bool:
             chosen = min(cands, key=lambda r: (int(r.get("x", 0)) ** 2 + int(r.get("y", 0)) ** 2))
             chosen["is_start"] = True
 
+    # 连通性校验：把与主块断开区域之间的空隙用驿站桥接，保证开局起点能走到全图
+    try:
+        bridges = _ensure_grid_connectivity(main, size)
+        if bridges:
+            print(f"[SimLife] 地图连通性补全：新增 {bridges} 个桥接驿站")
+    except Exception as e:
+        print(f"[SimLife] 地图连通性校验失败: {e}")
+
     if added:
         print(f"[SimLife] 城镇骨架已铺设：+{n_mixed}大城 +{n_races}主城 +{n_towns}小镇（共新增{added}格）")
     return True
@@ -621,7 +941,8 @@ def _ensure_town_skeleton(setting: dict) -> bool:
 
 def _name_town_skeleton(setting: dict) -> None:
     """LLM 为骨架城镇批量生成贴合主题的名字/描述/势力归属。
-    一次调用生成多个城镇，失败则保留占位名（不阻塞世界创建）。
+    分小批调用（降低长输出被 max_tokens 截断的概率）；
+    LLM 失败/漏项时用主题化名字兜底，绝不留下"村镇1/大都城1"这类占位名。
     """
     import re
 
@@ -646,12 +967,18 @@ def _name_town_skeleton(setting: dict) -> None:
 
     type_label = {"mixed_city": "混合大城市(各族混居)", "race_capital": "种族主城(某族专属)",
                   "town": "小镇"}
-    lines = []
-    for r in targets:
-        capital_note = f"（族：{r.get('capital_race')}）" if r.get("capital_race") else ""
-        lines.append(f"- {r.get('region_id')}：{type_label.get(r.get('region_type'), '城镇')}{capital_note}")
 
-    prompt = f"""【世界主题】{str(setting.get('world_name',''))}（{str(setting.get('world_type',''))}）
+    llm = get_llm_client()
+    named = {}
+    _BATCH = 8
+    for _start in range(0, len(targets), _BATCH):
+        chunk = targets[_start:_start + _BATCH]
+        lines = []
+        for r in chunk:
+            capital_note = f"（族：{r.get('capital_race')}）" if r.get("capital_race") else ""
+            lines.append(f"- {r.get('region_id')}：{type_label.get(r.get('region_type'), '城镇')}{capital_note}")
+
+        prompt = f"""【世界主题】{str(setting.get('world_name',''))}（{str(setting.get('world_type',''))}）
 地理概览：{str(setting.get('geography',{}).get('overview',''))[:200]}
 种族：{race_names or '（无）'}
 势力（可选）：{faction_src or '（无）'}
@@ -667,26 +994,93 @@ def _name_town_skeleton(setting: dict) -> None:
 只输出JSON，不要任何其他文字：
 {{"towns":[{{"id":"字母id(对应上面)","name":"城名","description":"描述","faction_id":"势力id或空"}},...]}}
 """
-    llm = get_llm_client()
-    data = _llm_json(llm, prompt, max_tokens=2000, temperature=0.7,
-                   attempts=2, label="城镇批量命名")
-    if not data:
-        print("[SimLife] 城镇命名：多次尝试失败，保留占位名")
-        return
-    towns = {t["id"]: t for t in data.get("towns") or [] if isinstance(t, dict) and t.get("id")}
-    filled = 0
-    for r in main:
-        if not isinstance(r, dict) or r.get("region_id") not in towns:
+        data = _llm_json(llm, prompt, max_tokens=1500, temperature=0.7, attempts=3,
+                         timeout=_WORLD_AUX_TIMEOUT,
+                         label=f"城镇批量命名({_start + 1}-{_start + len(chunk)})")
+        if not data:
             continue
-        t = towns[r["region_id"]]
+        for t in data.get("towns") or []:
+            if isinstance(t, dict) and t.get("id") and t.get("name"):
+                named[str(t["id"]).strip()] = t
+
+    filled = 0
+    used_names = set()
+    for r in main:
+        if not isinstance(r, dict):
+            continue
+        t = named.get(str(r.get("region_id")))
+        if not t:
+            continue
         if t.get("name"):
-            r["name"] = t["name"]
+            r["name"] = str(t["name"]).strip()
         if t.get("description"):
-            r["description"] = t["description"]
-        if t.get("faction_id"):
-            r["faction_id"] = t["faction_id"]
+            r["description"] = str(t["description"]).strip()
+        fid = str(t.get("faction_id") or "").strip()
+        if fid:
+            r["faction_id"] = fid
+        used_names.add(str(r.get("name") or ""))
         filled += 1
-    print(f"[SimLife] 城镇命名完成：{filled}/{len(targets)} 个城镇已获得贴合主题的名字")
+
+    # 兜底：LLM 未命名/漏掉的骨架城镇用主题化名字，避免出现占位名
+    _PLACEHOLDER = re.compile(r"(村镇|大都城|小城|驿道)\d+")
+    for i, r in enumerate(targets, 1):
+        nm = str(r.get("name") or "").strip()
+        is_placeholder = (
+            not nm
+            or bool(_PLACEHOLDER.fullmatch(nm))
+            # 种族主城骨架占位名形如「精灵之都」，只认这一种精确形式，避免误伤真城名
+            or (r.get("region_type") == "race_capital" and r.get("capital_race")
+                and nm == f"{r.get('capital_race')}之都")
+        )
+        if not is_placeholder:
+            continue
+        r["name"] = _fallback_town_name(setting, r, i, used_names)
+        if not r.get("description"):
+            r["description"] = (
+                f"坐落于{setting.get('world_name', '此界')}的"
+                f"{type_label.get(r.get('region_type'), '城镇')}，旅人在此补给歇脚。"
+            )
+    print(f"[SimLife] 城镇命名完成：LLM 命名 {filled}/{len(targets)}，其余使用主题兜底名")
+
+
+def _fallback_town_name(setting: dict, region: dict, idx: int, used: set) -> str:
+    """LLM 命名失败时的主题兜底名：用世界名的字根 + 类型后缀，避免占位名。"""
+    import re
+    world_name = str(setting.get("world_name") or "").strip()
+    is_cjk = bool(re.search(r"[\u4e00-\u9fff]", world_name))
+    cjk_base = re.sub("(世界|大陆|天下|江湖|王朝|列国)$", "",
+                      re.sub(r"[^\u4e00-\u9fff]", "", world_name))[:2] or "远"
+    en_base = re.sub(r"[^A-Za-z]", "", world_name)[:8] or "Aether"
+
+    pools = {
+        "mixed_city": (["城", "府", "京", "都", "州", "邑"],
+                       ["holm", "gate", "bay", "wick", "burg", "keep"]),
+        "race_capital": (["王城", "圣城", "祖庭", "大帐", "王庭", "祖城"],
+                         ["hold", "spire", "crest", "throne", "crown"]),
+        "town": (["镇", "村", "驿", "铺", "关", "寨", "渡", "集", "堡", "坞", "津", "庄"],
+                 ["ton", "ford", "stead", "hollow", "reach", "vale", "moor", "crossing"]),
+    }
+    cn, en = pools.get(region.get("region_type"), pools["town"])
+    affix_cn = ["", "东", "西", "南", "北", "上", "下", "新"]
+    affix_en = ["", "East ", "West ", "South ", "North ", "Old ", "New "]
+
+    # 种族主城优先用族名做字根，保留种族归属感
+    race_name = str(region.get("capital_race") or "").strip()
+    if race_name and is_cjk:
+        base = re.sub(r"[^\u4e00-\u9fff]", "", race_name)[:2] or cjk_base
+    else:
+        base = cjk_base if is_cjk else en_base
+
+    # 按「后缀 × 方位」组合出候选名，重名时先换方位再换后缀，避免出现「灰烬镇2」这类数字名
+    for affix in (affix_cn if is_cjk else affix_en):
+        for suffix in (cn if is_cjk else en):
+            cand = f"{base}{affix}{suffix}" if is_cjk else f"{affix}{base}{suffix}".strip()
+            if cand not in used:
+                used.add(cand)
+                return cand
+    fallback = f"边城{idx}"
+    used.add(fallback)
+    return fallback
 
 
 def generate_world_setting(
@@ -796,7 +1190,8 @@ world_id（英文小写id）、world_name、world_type、era、communication（d
     # 首次尝试 + 失败重试（解析失败时用更低 temperature 再试一次）
     for attempt, temp in ((1, 0.8), (2, 0.4)):
         try:
-            response = llm.generate(prompt, max_tokens=8000, temperature=temp, thinking=False)
+            response = llm.generate(prompt, max_tokens=8000, temperature=temp, thinking=False,
+                                    timeout=_WORLD_GEN_TIMEOUT)
             response = response.strip()
             # 提取 JSON（可能被 markdown 代码块包裹）
             json_match = re.search(r'\{[\s\S]*\}', response)
@@ -839,6 +1234,11 @@ world_id（英文小写id）、world_name、world_type、era、communication（d
 
     # 确保 geography.grid.main_regions 存在（LLM 漏生成时用世界类型模板兜底）
     try:
+        # region_id 清洗：去尾部逗号/非法字符/重复，避免脏 id 污染文件名与存档 key
+        _sanitize_region_ids(setting)
+        # 区域类型归一化：LLM 常写"城镇/险地/门派圣地"等中文类型，不转标准枚举会让
+        # 城镇被地图当成野区（刷怪、无城镇交互）
+        _normalize_grid_region_types(setting)
         _build_grid_main_regions(setting)
         # 城镇分类骨架：4 混合大城市 + N 种族主城 + 10 小镇（骨架硬编码，内容后续填充）
         _ensure_town_skeleton(setting)
@@ -877,6 +1277,22 @@ world_id（英文小写id）、world_name、world_type、era、communication（d
         factions = setting["factions"]
         if factions:
             setting["factions"] = [world_schema.sanitize_faction(f) for f in factions if isinstance(f, dict)]
+            # id 归一：LLM 漏填 id 时 sanitize_faction 会把多个势力都退化成 "faction"，
+            # 撞同一 id 会让区域阵营归属/据点关系全部指向同一个势力。
+            # 这里优先用势力名生成语义 id（faction_1 这类无意义 id 不利于区域引用）。
+            _fid_used = set()
+            for _i, _f in enumerate(setting["factions"], 1):
+                _fid = str(_f.get("id") or "").strip()
+                if not _fid or _fid == "faction" or _fid in _fid_used:
+                    _fid = _slug_region_id(_f.get("name") or "") or ""
+                if not _fid or _fid in _fid_used:
+                    _fid = f"faction_{_i}"
+                    _n = 2
+                    while _fid in _fid_used:
+                        _fid = f"faction_{_i}_{_n}"
+                        _n += 1
+                _fid_used.add(_fid)
+                _f["id"] = _fid
 
         # 清洗世界 BOSS 为标准结构（数量 3-8，等级固定曲线）
         # 关键：无论 LLM 是否生成了 world_bosses，只要字段是列表就执行数量兜底，
@@ -898,6 +1314,29 @@ world_id（英文小写id）、world_name、world_type、era、communication（d
             dangers["monster_species"] = [
                 world_schema.sanitize_species(s) for s in raw_sp if isinstance(s, dict)
             ]
+        # monster_types 为空时用生态册物种补齐：否则地图只会刷内置的史莱姆/哥布林/巨龙，
+        # 与刚生成的世界观完全脱节（新世界常见 LLM 漏给 monster_types）
+        if not dangers.get("monster_types") and dangers.get("monster_species"):
+            _derived_types = []
+            for _sp in dangers["monster_species"]:
+                _lr = _sp.get("level_range") or []
+                _lv = 5
+                try:
+                    _vals = [int(v) for v in _lr] if isinstance(_lr, list) and _lr else []
+                    _lv = sum(_vals) // len(_vals) if _vals else 5
+                except (TypeError, ValueError):
+                    _lv = 5
+                _derived_types.append({
+                    "name": _sp.get("name", ""),
+                    "level": _lv,
+                    "danger_level": max(1, min(5, _lv // 10 + 1)),
+                    "taxonomy": _sp.get("taxonomy", ""),
+                    "species": _sp.get("name", ""),
+                    "habitat": _sp.get("habitat", "") or _sp.get("biome", ""),
+                    "weakness": _sp.get("weakness", ""),
+                    "drop_materials": _sp.get("drop_materials", []),
+                })
+            dangers["monster_types"] = _derived_types
         raw_bosses = dangers.get("world_bosses", [])
         if isinstance(raw_bosses, list):
             bosses = [world_schema.sanitize_world_boss(b) for b in raw_bosses if isinstance(b, dict)]
@@ -945,6 +1384,18 @@ world_id（英文小写id）、world_name、world_type、era、communication（d
                 detail = _find_region_detail(r_def)
                 if detail:
                     r = dict(detail)
+                    # 细化阶段的 LLM 常漏写危险度/类型：用 grid 预设补齐，否则区域文件
+                    # 落盘后 danger_level 为空，运行时会退化成危险度 1（与地图坐标不一致）
+                    if not r.get("danger_level"):
+                        r["danger_level"] = r_def.get("danger_level", 1)
+                    if not r.get("region_type"):
+                        r["region_type"] = r_def.get("region_type", "wild")
+                    if not r.get("biome"):
+                        r["biome"] = r_def.get("biome") or r.get("region_type") or "wild"
+                    if r.get("x") is None:
+                        r["x"] = r_def.get("x", 0)
+                    if r.get("y") is None:
+                        r["y"] = r_def.get("y", 0)
                 else:
                     r = {
                         "name": r_def.get("name", ""),
@@ -995,10 +1446,14 @@ world_id（英文小写id）、world_name、world_type、era、communication（d
                 if fid and rids:
                     presence[fid] = rids
             relations["faction_presence"] = presence
-        if not relations.get("storylines"):
-            relations["storylines"] = []
-        if not relations.get("characters"):
-            relations["characters"] = []
+        if not relations.get("storylines") or not relations.get("characters"):
+            # LLM 不生成 relations 时，从世界 BOSS 派生主线剧情线 + 人物行踪，
+            # 避免新世界生成后 relations 里这两项永远为空（区域叙事没有主线可讲）
+            _sl, _ch = world_schema.derive_relations_from_bosses(setting)
+            if not relations.get("storylines"):
+                relations["storylines"] = _sl
+            if not relations.get("characters"):
+                relations["characters"] = _ch
         wm.save_relations(world_id, relations)
     except Exception as e:
         print(f"[SimLife] 世界观标准化落盘失败: {e}")
@@ -1028,8 +1483,28 @@ def _refine_region_details(world_setting: dict, world_id: str):
         print("[SimLife] 区域细化：无区域文件，跳过")
         return
 
-    factions = world_setting.get("factions", []) or []
-    faction_names = "、".join(f.get("name", "") for f in factions[:4] if isinstance(f, dict))
+    factions = [f for f in (world_setting.get("factions", []) or []) if isinstance(f, dict)]
+    # 阵营白名单：prompt 里给出标准 id=name 列表，并用于归一化 LLM 自造的 id 变体。
+    # 不这么做时 LLM 会为同一个势力造出 wulinmeng / wulin_meng / white_alliance 等多套 id。
+    faction_whitelist = "\n".join(
+        f"- id={f.get('id')}｜name={f.get('name')}"
+        for f in factions if f.get("id")
+    )
+    _fid_alias = {}
+    for f in factions:
+        fid = str(f.get("id") or "").strip()
+        if not fid:
+            continue
+        for k in (fid, fid.replace("_", ""), fid.lower(),
+                  str(f.get("name") or "").strip()):
+            if k:
+                _fid_alias[k] = fid
+
+    def _norm_fid(raw) -> str:
+        """把 LLM 给的势力 id 归一到世界设定的标准 id；识别不了返回空。"""
+        k = str(raw or "").strip().strip(",;，；")
+        return (_fid_alias.get(k) or _fid_alias.get(k.replace("_", ""))
+                or _fid_alias.get(k.lower()) or "")
 
     # 世界概述（作为 LLM 生成时的一致约束）
     geo = world_setting.get("geography", {}) or {}
@@ -1080,7 +1555,8 @@ def _refine_region_details(world_setting: dict, world_id: str):
 气候：{rclimate}
 关键地点：{'、'.join(key_locs[:4])}
 
-这个世界的主要势力：{faction_names or '（无）'}
+这个世界的主要势力（faction_id / region_faction_ids 只能从下列标准 id 中选，禁止自造新 id；都不合适就留空）：
+{faction_whitelist or '（无）'}
 
 请为该区域生成一份完整的"迷你世界设定"，要求完全符合这个世界观和该区域的环境特色，
 包括【NPC】【威胁怪物】【资源】【本地剧情】【势力据点】以及它们之间的【关系】，让这个区域像一个小世界一样自洽。
@@ -1102,11 +1578,13 @@ def _refine_region_details(world_setting: dict, world_id: str):
   "relationships": [
     {{"from": "元素名", "from_type": "npc/monster/faction/resource/quest", "to": "元素名", "to_type": "npc/monster/faction/resource/quest", "relation": "守护/控制/隶属/发布/敌对/依赖/交易", "description": "一句话说明关系"}}
   ],
-  "region_faction_ids": ["驻留本区域的势力英文id（从上方势力中选择，最多2个）"]
+  "region_faction_ids": []
 }}
 
 要求：
 - 生成 {npc_range} 个 NPC，1-3 个怪物，1-3 种资源，1-2 个本地剧情
+- 所有 faction_id / region_faction_ids 必须使用上方势力列表里的标准 id（原样复制，不要翻译或改写）
+- region_faction_ids 填驻留本区域的势力标准 id（最多2个），都不合适就输出空数组 []
 - 资源与怪物、NPC与势力、剧情与NPC之间要有关系：如怪物守护资源、NPC归属势力、NPC发布剧情
 - NPC 和怪物必须符合区域环境（如森林区配森林生物，矿区配矿石生物和矿脉资源）
 - 等级参考该区域强度（新手村低，深处高）
@@ -1117,7 +1595,8 @@ def _refine_region_details(world_setting: dict, world_id: str):
             # 偶发空响应/截断/格式畸形：最多重试 3 次。
             # 用 _llm_json 统一封装，任何一次调用/解析异常都会重试而非直接崩。
             data = _llm_json(llm, prompt, max_tokens=1800, temperature=0.8,
-                             attempts=3, label=f"区域细化({rname})")
+                             attempts=3, timeout=_WORLD_AUX_TIMEOUT,
+                             label=f"区域细化({rname})")
             if not isinstance(data, dict):
                 print(f"[SimLife] 区域 {rname} 细化生成：未提取到JSON，跳过")
                 return (rid, rname, None)
@@ -1132,6 +1611,10 @@ def _refine_region_details(world_setting: dict, world_id: str):
             # NPC
             npcs = data.get("npcs", [])
             if npcs and isinstance(npcs, list):
+                # 阵营 id 先归一到世界设定的标准 id，LLM 自造变体一律清空
+                for _n in npcs:
+                    if isinstance(_n, dict) and _n.get("faction_id"):
+                        _n["faction_id"] = _norm_fid(_n.get("faction_id"))
                 region["npcs"] = world_schema.sanitize_region({"npcs": npcs}).get("npcs", [])
 
             # 威胁怪物 → 存入区域 monsters（含战斗数据）。
@@ -1157,10 +1640,17 @@ def _refine_region_details(world_setting: dict, world_id: str):
             if relationships and isinstance(relationships, list):
                 region["relationships"] = relationships
 
-            # 势力据点
-            region_factions = data.get("region_faction_ids", [])
-            if region_factions and isinstance(region_factions, list):
-                region["factions"] = [f for f in region_factions[:2] if isinstance(f, str)]
+            # 势力据点（只接受白名单内的标准 id）
+            raw_factions = data.get("region_faction_ids", [])
+            region_factions = []
+            if isinstance(raw_factions, list):
+                for _raw in raw_factions:
+                    _fid = _norm_fid(_raw)
+                    if _fid and _fid not in region_factions:
+                        region_factions.append(_fid)
+                region_factions = region_factions[:2]
+            if region_factions:
+                region["factions"] = region_factions
 
             # 完整性兜底：人/怪物/资源/剧情/关系齐全（LLM 遗漏时用规则模板补齐）
             region = world_schema.ensure_region_completeness(region, world_setting)
