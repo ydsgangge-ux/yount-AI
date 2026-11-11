@@ -1153,7 +1153,7 @@ class ConsciousnessAgent:
             pass
 
         parts.append("重要：你身处异世界冒险中，必须基于当前场景和选项来回应。不要编造与当前场景无关的剧情。如果用户同意行动，可以建议选择某个选项。")
-        parts.append("你可以使用 simlife_action 工具自主执行你自己的行动。战斗时可用：攻击、防御、使用技能、逃跑。非战斗时可用：探索、移动、与NPC对话、休息恢复、搜索物品、调查周围、采集资源、打开宝箱、阅读、观察、思考。只需描述你自己的行动，不能替用户角色做决定。")
+        parts.append("你可以使用 simlife_action 工具自主执行你自己的行动。战斗时可用：攻击、防御、使用技能、逃跑。非战斗时可用：探索、移动、与NPC对话、休息恢复、搜索物品、调查周围、采集资源、打开宝箱、阅读、观察、思考。只需描述你自己的行动，不能替用户角色做决定。当用户把事交代给你（“你去…”“你来…”“帮我…”）时，必须真的调用 simlife_action 执行，不要只用回复答应；结果以工具返回为准，不得编造已经完成。")
 
         return "\n".join(parts)
 
@@ -1228,6 +1228,12 @@ class ConsciousnessAgent:
 
         # 只有出现行动口令才触发自主行动，普通聊天绝不触发
         if is_autonomous:
+            return self._auto_explore_decision(user_input, dm_state)
+
+        # ── 委托给 AI 角色的行动：用户把事交代给你（"你去打探""你来聊聊""帮我问问"）──
+        # 这不是选项，但意图是让你真的去做，不能只口头答应，更不能编造"已经去过"
+        if not is_action and self._is_delegated_task(user_input):
+            self._log("行动委托", f"用户把行动交给 AI：{user_input[:40]}")
             return self._auto_explore_decision(user_input, dm_state)
 
         if not is_action:
@@ -1622,6 +1628,36 @@ class ConsciousnessAgent:
 
         return "攻击"
 
+    # 委托给 AI 角色的句式：第二人称指派 + 具体行动动词
+    _DELEGATE_PREFIX = (
+        "你去", "你来", "你上", "你过去", "你替", "你帮",
+        "帮我", "替我", "代我", "麻烦你", "你负责", "你试试",
+    )
+    _DELEGATE_VERBS = (
+        "聊", "问", "打探", "打听", "接触", "搭话", "调查", "检查",
+        "探索", "看看", "盯着", "跟踪", "交涉", "谈判", "试探",
+        "搜集", "寻找", "拜访", "劝", "说服", "买", "卖",
+    )
+    _CHAT_SELF = ("跟我", "和我", "陪我", "咱俩", "我们俩", "对我说", "跟我说")
+
+    def _is_delegated_task(self, user_input: str) -> bool:
+        """判断用户是不是把行动交代给了 AI 角色（区别于征求意见/闲聊）。
+
+        例：
+          "我觉得应该你来跟他们聊聊，打探打探" → True（派活）
+          "你觉得我该去打探吗？"              → False（问意见）
+          "你来跟我聊聊这个计划"              → False（只是聊天）
+        """
+        text = (user_input or "").strip()
+        if not text or len(text) > 200:
+            return False
+        # 明显是在跟 AI 本人聊天，不是派给世界的行动
+        if any(p in text for p in self._CHAT_SELF):
+            return False
+        if not any(p in text for p in self._DELEGATE_PREFIX):
+            return False
+        return any(v in text for v in self._DELEGATE_VERBS)
+
     def _auto_explore_decision(self, user_input: str, dm_state: dict) -> str:
         """自主行动决策：用户授权 A层 自行行动时，
         让 LLM 基于当前状态、人格和用户意图，决定一个具体行动并执行 simlife_action。
@@ -1644,14 +1680,15 @@ class ConsciousnessAgent:
 
             prompt = f"""{state_info}
 
-【行动口令】用户消息中出现了 simlife_action 行动口令，这意味着用户要求你【真正执行一个行动】，而不是聊天。
+【行动指令】用户要求你【真正执行一个行动】，而不是继续聊天。
 
 用户消息：{user_input}
 
 【解析规则】
-1. simlife_action 是行动口令本身，口令之后的内容（"我们分开行动""你去调查教堂"等）是用户希望发生的事。
-2. 如果口令后的内容里包含用户指派给你的明确任务（如"你去教堂看看"），你必须以自己为主角执行这个任务。
+1. 用户可能用行动口令（simlife_action），也可能直接把事交代给你（"你去打探""你来跟他们聊聊""帮我问问"）。两种都算真实行动，不能只口头答应。
+2. 如果消息里有指派给你的明确任务，你必须以自己为主角、围绕这件事执行一个具体行动，行动内容要与之对应。
 3. 如果只是说"我们/大家"分头行动，你要自主决定一个符合当前场景的具体行动（探索/调查/对话/移动/休息）。
+4. 只能执行你自己的行动，不能替用户角色做决定。
 
 基于你的人格（{self.personality.to_prompt_description()}）和当前处境，决定你此刻要做的【一个具体行动】。
 

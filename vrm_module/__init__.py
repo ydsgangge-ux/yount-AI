@@ -20,3 +20,11 @@ try:
     desktop_pet_class = DesktopPet
 except Exception as e:
     print(f"[VRM] 桌面宠物加载失败，已跳过: {e}")
+
+# 素材驱动桌宠（视频/动图），与 Live2D 二选一，在设置里切换
+media_pet_class = None
+try:
+    from .media_pet import MediaPet
+    media_pet_class = MediaPet
+except Exception as e:
+    print(f"[VRM] 素材桌宠加载失败，已跳过: {e}")

@@ -532,7 +532,8 @@ class ChatPage(QWidget):
         self._msg_layout = QVBoxLayout(self._msg_container)
         self._msg_layout.setContentsMargins(16, 16, 16, 16)
         self._msg_layout.setSpacing(10)
-        self._msg_layout.addStretch()
+        # 顶部留一个弹簧：消息少时整体贴底（紧挨输入框），消息多时弹簧自动压缩、正常滚动
+        self._msg_layout.insertStretch(0, 1)
         self._scroll.setWidget(self._msg_container)
 
         # 输入区
@@ -622,25 +623,6 @@ class ChatPage(QWidget):
         right_lay = QVBoxLayout(right_col)
         right_lay.setContentsMargins(0, 0, 0, 0)
         right_lay.setSpacing(0)
-
-        # 桌面宠物（悬浮在桌面上，不嵌在主窗口内）
-        self.vrm_widget = None
-        try:
-            from vrm_module import desktop_pet_class
-            from desktop.config import load_config
-            _cfg = load_config()
-            print(f"[DesktopPet] desktop_pet_class={desktop_pet_class}, vrm_enabled={_cfg.get('vrm_enabled', True)}", flush=True)
-            if desktop_pet_class and _cfg.get("vrm_enabled", True):
-                self.vrm_widget = desktop_pet_class(
-                    width=_cfg.get("vrm_width", 260),
-                    height=_cfg.get("vrm_height", 380),
-                )
-                self.vrm_widget.show()
-                print(f"[DesktopPet] 已显示, 位置=({self.vrm_widget.x()},{self.vrm_widget.y()})", flush=True)
-            elif not desktop_pet_class:
-                print("[DesktopPet] desktop_pet_class 为 None，跳过", flush=True)
-        except Exception as e:
-            print(f"[DesktopPet] 桌面宠物加载跳过: {e}", flush=True)
 
         # 工具面板
         self.tool_panel = ToolPanel()
@@ -842,7 +824,7 @@ class ChatPage(QWidget):
         bl.addWidget(img_lbl)
         if not is_user:
             bl.addStretch()
-        self._msg_layout.insertWidget(self._msg_layout.count() - 1, bubble)
+        self._msg_layout.addWidget(bubble)
         self._scroll_to_bottom()
 
     def fill_input(self, text: str):
@@ -855,16 +837,12 @@ class ChatPage(QWidget):
 
     def add_user_message(self, text: str):
         bubble = MessageBubble(text, is_user=True)
-        self._msg_layout.insertWidget(
-            self._msg_layout.count() - 1, bubble
-        )
+        self._msg_layout.addWidget(bubble)
         self._scroll_to_bottom()
 
     def add_ai_message(self, text: str, meta: dict = None):
         bubble = MessageBubble(text, is_user=False, meta=meta)
-        self._msg_layout.insertWidget(
-            self._msg_layout.count() - 1, bubble
-        )
+        self._msg_layout.addWidget(bubble)
         self._scroll_to_bottom()
 
     def add_dm_system_message(self, text: str, choices: list = None):
@@ -976,9 +954,7 @@ class ChatPage(QWidget):
         free_action_row.addWidget(send_btn)
         layout.addLayout(free_action_row)
 
-        self._msg_layout.insertWidget(
-            self._msg_layout.count() - 1, container
-        )
+        self._msg_layout.addWidget(container)
         self._scroll_to_bottom()
 
     def _on_dm_choice(self, choice_id: str, choice_text: str):
@@ -1143,9 +1119,8 @@ class ChatPage(QWidget):
             "background:#21262d;border-radius:8px;"
         )
         lbl.setObjectName("thinking_indicator")
-        self._msg_layout.insertWidget(
-            self._msg_layout.count() - 1, lbl,
-            alignment=Qt.AlignmentFlag.AlignLeft
+        self._msg_layout.addWidget(
+            lbl, alignment=Qt.AlignmentFlag.AlignLeft
         )
         self._scroll_to_bottom()
         return lbl
@@ -1161,12 +1136,15 @@ class ChatPage(QWidget):
                     break
 
     def _scroll_to_bottom(self):
-        QTimer.singleShot(
-            80,
-            lambda: self._scroll.verticalScrollBar().setValue(
-                self._scroll.verticalScrollBar().maximum()
-            )
-        )
+        """滚到底部。QLabel 自动换行的高度要等布局计算完，单次定时可能滚不到底，
+        这里补几次短延迟，确保新气泡真正贴底可见。"""
+        bar = self._scroll.verticalScrollBar()
+
+        def _to_bottom():
+            bar.setValue(bar.maximum())
+
+        for _delay in (0, 60, 180):
+            QTimer.singleShot(_delay, _to_bottom)
 
 
 # ── 记忆库页 ──────────────────────────────────────
@@ -2000,6 +1978,42 @@ class SettingsPage(QWidget):
         opacity_row.addWidget(self._opacity_lbl)
         win_lay.addLayout(opacity_row)
 
+        # 桌面宠物
+        pet_box = QGroupBox("🐾 桌面宠物")
+        pet_lay = QGridLayout(pet_box)
+
+        pet_lay.addWidget(QLabel("启用桌宠："), 0, 0)
+        self._pet_enabled = QCheckBox("在桌面显示桌宠")
+        self._pet_enabled.setChecked(self._cfg.get("vrm_enabled", True))
+        pet_lay.addWidget(self._pet_enabled, 0, 1)
+
+        pet_lay.addWidget(QLabel("渲染方式："), 1, 0)
+        self._pet_engine = QComboBox()
+        self._pet_engine.setStyleSheet(COMBO_STYLE)
+        self._pet_engine.addItem("Live2D 角色（本地模型，有表情/口型）", "live2d")
+        self._pet_engine.addItem("视频·动图素材（轻量，不会出黑框）", "media")
+        _saved_engine = str(self._cfg.get("pet_engine", "live2d") or "live2d").lower()
+        for i in range(self._pet_engine.count()):
+            if self._pet_engine.itemData(i) == _saved_engine:
+                self._pet_engine.setCurrentIndex(i)
+                break
+        pet_lay.addWidget(self._pet_engine, 1, 1)
+
+        pet_hint = QLabel(
+            "素材模式是陪伴型的：桌宠跟着 AI 的情绪走。右键桌宠 → 打开素材文件夹，"
+            "把 mp4/webm/gif 分别放进 idle、happy、sad、angry、surprised、thinking、"
+            "speaking、sleepy 文件夹即可；情绪强度低于 0.25 时保持平静，开心/难过/生气/"
+            "惊讶播一遍就回平静。想要透明背景请用 webm（VP9+alpha）或 apng/png，"
+            "mp4 会是实心矩形。保存后立即切换。"
+        )
+        pet_hint.setWordWrap(True)
+        pet_hint.setStyleSheet("color:#8b949e;font-size:11px;")
+        pet_lay.addWidget(pet_hint, 2, 0, 1, 2)
+
+        pet_open_btn = QPushButton("📂 打开素材文件夹")
+        pet_open_btn.clicked.connect(self._open_pet_assets)
+        pet_lay.addWidget(pet_open_btn, 3, 1)
+
         # OCR
         ocr_box = QGroupBox("OCR 设置")
         ocr_lay = QGridLayout(ocr_box)
@@ -2367,6 +2381,7 @@ class SettingsPage(QWidget):
         layout.addWidget(vision_box)
         layout.addWidget(hotkey_box)
         layout.addWidget(win_box)
+        layout.addWidget(pet_box)
         layout.addWidget(tts_box)
         layout.addWidget(think_box)
         layout.addWidget(assoc_box)
@@ -2483,6 +2498,17 @@ class SettingsPage(QWidget):
         else:
             AutoStart.disable()
 
+    def _open_pet_assets(self):
+        """打开素材桌宠的素材目录（顺带把内置素材铺进去）。"""
+        try:
+            from PyQt6.QtCore import QUrl
+            from PyQt6.QtGui import QDesktopServices
+            from vrm_module.media_pet import PetAssets
+            root = PetAssets().root
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(root)))
+        except Exception as e:
+            self._save_msg.setText(f"打开素材文件夹失败: {e}")
+
     def _save(self):
         provider_key = self._provider.currentData() or "deepseek"
         lang_key     = self._lang_combo.currentData() or "zh"
@@ -2497,6 +2523,9 @@ class SettingsPage(QWidget):
         self._cfg["hotkey_screenshot"] = self._hk_screenshot.text().strip()
         self._cfg["tray_minimize"]     = self._chk_tray.isChecked()
         self._cfg["float_opacity"]     = self._opacity_slider.value() / 100.0
+        # 桌面宠物
+        self._cfg["vrm_enabled"]       = self._pet_enabled.isChecked()
+        self._cfg["pet_engine"]        = self._pet_engine.currentData() or "live2d"
         self._cfg["tts_enabled"]       = self._tts_enable.isChecked()
         self._cfg["tts_voice"]         = self._tts_voice.currentData()
         self._cfg["tts_rate"]          = self._tts_rate.value()
@@ -2538,7 +2567,7 @@ class SettingsPage(QWidget):
 
         save_config(self._cfg)
         self.settings_changed.emit(self._cfg)
-        self._save_msg.setText("✅ Saved. Restart to apply.")
+        self._save_msg.setText("✅ 已保存（桌宠渲染方式已即时切换，其余重启后生效）")
         QTimer.singleShot(3000, lambda: self._save_msg.setText(""))
 
 
@@ -5532,6 +5561,14 @@ class MainWindow(QMainWindow):
         self._setup_ui()
         self._setup_statusbar()
 
+        # 桌面宠物（悬浮在桌面上，独立窗口，不嵌在主窗口内）
+        self.vrm_widget = None
+        self._pet_engine = ""
+        try:
+            self._create_pet(load_config())
+        except Exception as e:
+            print(f"[DesktopPet] 桌面宠物加载跳过: {e}", flush=True)
+
         # 启动后 2 秒检查离线消息
         QTimer.singleShot(2000, self._check_offline_messages)
 
@@ -5542,11 +5579,17 @@ class MainWindow(QMainWindow):
             layout = chat._msg_layout
             for i in range(layout.count() - 1, -1, -1):
                 item = layout.itemAt(i)
-                if item and item.widget():
-                    w = item.widget()
+                if item is None:
+                    continue
+                w = item.widget()
+                if w is not None:
                     layout.removeWidget(w)
                     w.deleteLater()
-            layout.addStretch()
+                else:
+                    # 清掉旧的弹簧，稍后统一在顶部补一个，避免越清越多
+                    layout.removeItem(item)
+            layout.insertStretch(0, 1)
+            chat._scroll_to_bottom()
         except Exception:
             pass
 
@@ -6660,10 +6703,63 @@ class MainWindow(QMainWindow):
                 QTimer.singleShot(0, self.learner_page.on_learn_done)
         threading.Thread(target=_run, daemon=True).start()
 
+    def _create_pet(self, cfg: dict):
+        """按 pet_engine 创建桌宠：live2d=本地模型，media=视频/动图素材。"""
+        from vrm_module import desktop_pet_class, media_pet_class
+        if not cfg.get("vrm_enabled", True):
+            self._pet_engine = "off"
+            print("[DesktopPet] 设置里已关闭桌宠", flush=True)
+            return
+        engine = str(cfg.get("pet_engine", "live2d") or "live2d").lower()
+        if engine == "media":
+            if not media_pet_class:
+                print("[DesktopPet] 素材桌宠不可用，回退 Live2D", flush=True)
+                engine = "live2d"
+            else:
+                self.vrm_widget = media_pet_class()
+        if engine == "live2d":
+            if not desktop_pet_class:
+                print("[DesktopPet] Live2D 桌宠不可用，跳过", flush=True)
+                self._pet_engine = ""
+                return
+            self.vrm_widget = desktop_pet_class(
+                width=cfg.get("vrm_width", 260),
+                height=cfg.get("vrm_height", 380),
+            )
+        self._pet_engine = engine
+        self.vrm_widget.show()
+        print(f"[DesktopPet] 已显示（{engine}）, 位置=({self.vrm_widget.x()},{self.vrm_widget.y()})", flush=True)
+
+    def _rebuild_pet(self, cfg: dict):
+        """设置里改了渲染方式：销毁旧桌宠并立刻重建新的。"""
+        engine = "off" if not cfg.get("vrm_enabled", True) else str(
+            cfg.get("pet_engine", "live2d") or "live2d"
+        ).lower()
+        if engine == self._pet_engine:
+            return
+        old = getattr(self, "vrm_widget", None)
+        self.vrm_widget = None
+        if old is not None:
+            try:
+                old.close()
+                old.deleteLater()
+            except Exception:
+                pass
+        self._pet_engine = ""
+        try:
+            self._create_pet(cfg)
+        except Exception as e:
+            print(f"[DesktopPet] 切换桌宠失败: {e}", flush=True)
+
     def _on_settings_changed(self, cfg: dict):
         # 同步编程智能体页的大模型配置（改设置后下拉框/LLM 立即刷新）
         if hasattr(self, "coder_page"):
             self.coder_page.set_config(cfg)
+        # 桌宠渲染方式/开关：立即生效
+        try:
+            self._rebuild_pet(cfg)
+        except Exception as e:
+            print(f"[DesktopPet] 应用桌宠设置失败: {e}", flush=True)
         # 重建 agent 以应用新 API key —— 由主程序处理
 
     def _update_memory_count(self):

@@ -48,6 +48,8 @@ DEFAULT_CONFIG = {
     "vrm_enabled":       True,   # 是否启用 VRM 虚拟形象面板
     "vrm_width":         220,    # VRM 面板宽度 (px)
     "vrm_height":        220,    # VRM 面板高度 (px)
+    "pet_engine":        "live2d",  # 桌宠渲染方式："live2d" 本地模型 | "media" 视频/动图素材
+    "pet_size":          220,    # 素材桌宠基准尺寸 (px)
     # ── 语音识别（STT）──
     "stt_provider":      "deepseek",  # "deepseek" | "xunfei" | "whisper_local"
     "stt_language":      "zh",        # 识别语言

@@ -5,6 +5,11 @@
 PyQt6>=6.6.0
 # Web engine for VRM / Live2D rendering
 PyQt6-WebEngine
+# Media-driven desktop pet (webm/mp4/gif playback, bundles ffmpeg binary)
+imageio-ffmpeg>=0.4.9
+# Desktop pet auto-matte (remove solid background, output transparent APNG)
+opencv-python>=4.9.0
+numpy>=1.24.0
 
 # Screenshot + OCR
 Pillow>=10.0.0

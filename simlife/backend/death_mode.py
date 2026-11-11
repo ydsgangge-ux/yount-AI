@@ -35,6 +35,21 @@ from simlife.backend.ending_system import generate_hidden_ending, HiddenEnding
 from simlife.backend import villain_agent
 
 
+# 攻击意图关键词：判断"这句行动是不是要动手"
+_ATTACK_INTENT_KW = (
+    "杀死", "杀掉", "攻击", "袭击", "干掉", "除掉", "了结", "处决",
+    "抢劫", "击杀", "偷袭", "背刺", "动手", "大打出手",
+    "kill", "attack", "murder", "stab",
+)
+
+
+def _npc_field(npc, key: str, default=None):
+    """NPC 可能是对象也可能是 dict，统一取值。"""
+    if isinstance(npc, dict):
+        return npc.get(key, default)
+    return getattr(npc, key, default)
+
+
 # 可刷新小怪关键词：只有命中这些"特别普通"的怪，死后才会重新刷出；
 # 其余有名有姓的怪物一旦击败即永久登记，无法再新生（地区怪物总量控制）。
 REFRESHABLE_MOB_KEYWORDS = (
@@ -1424,9 +1439,15 @@ class DeathModeEngine:
                 enemies = state.get("enemies", [])
                 _killed = []
                 for e in enemies:
-                    if e.get("is_npc") and e.get("hp", 0) > 0:
-                        e["hp"] = 0
-                        _killed.append(e.get("name", "?"))
+                    # 只处决这次暂停点名的 NPC，别把场上其他残血 NPC 一起带走
+                    if not e.get("is_npc") or e.get("hp", 0) <= 0:
+                        continue
+                    if _npc_ids and e.get("npc_id") not in _npc_ids \
+                            and e.get("name", "") not in _npc_names:
+                        continue
+                    e["_npc_kill_confirmed"] = True
+                    e["hp"] = 0
+                    _killed.append(e.get("name", "?"))
                 # 清除暂停状态和最后一击标志
                 state.pop("npc_mercy_pause", None)
                 state.pop("_npc_finish_blow", None)
@@ -1489,11 +1510,9 @@ class DeathModeEngine:
                     "npc_spared": _npc_names,
                 }
             else:
-                # 其他行动：解除暂停状态，让用户行动正常处理（战斗状态保留，用户可继续战斗或做别的）
-                # 如果是攻击行动，设置 _npc_finish_blow 允许下一回合战斗击杀
-                _attack_keywords = ("攻击", "打", "继续战斗", "继续打", "出手", "动手", "attack")
-                if any(k in _action_lower for k in _attack_keywords):
-                    state["_npc_finish_blow"] = True  # 临时允许击杀
+                # 其他行动：解除暂停状态，让用户行动正常处理（战斗状态保留，用户可继续战斗或做别的）。
+                # 不设"允许击杀"旁路：只要没明确说杀死/放过，下一次致死伤害仍会被拦回 1 HP 并再次询问，
+                # 否则会出现"NPC 永远停在 1 HP、既不触发询问也打不死"的死锁。
                 state.pop("npc_mercy_pause", None)
 
         # ── 扫荡模式检测 ──
@@ -1647,9 +1666,9 @@ class DeathModeEngine:
                 # 记录已击败的特殊敌人（小怪不屏蔽，允许重复出现）
                 self._record_defeated(state, enemies)
 
-                # 坏人路线：检查被击败的敌人是否是NPC，如果是则记录死亡（只处理is_npc敌人）
+                # 坏人路线：检查被击败的敌人是否是NPC，如果是则记录死亡
                 _killer = state.get("user_character", {}).get("name", "用户") if sender == "user" else char.get("name", "AI")
-                _killed_npcs = self._record_npc_kills(state, [e.get("name", "") for e in enemies if e.get("is_npc")], killer=_killer)
+                _killed_npcs = self._record_npc_kills(state, [e.get("name", "") for e in enemies], killer=_killer)
                 if _killed_npcs:
                     result["npcs_killed"] = _killed_npcs
 
@@ -1728,7 +1747,7 @@ class DeathModeEngine:
                     state["kill_count"] += len(enemies_list)
                     self._record_defeated(state, enemies_list)
                     _killer = state.get("user_character", {}).get("name", "用户") if sender == "user" else char.get("name", "AI")
-                    _killed_npcs = self._record_npc_kills(state, [e.get("name", "") for e in enemies_list if e.get("is_npc")], killer=_killer)
+                    _killed_npcs = self._record_npc_kills(state, [e.get("name", "") for e in enemies_list], killer=_killer)
                     if _killed_npcs:
                         result["npcs_killed"] = _killed_npcs
                     growth_result = GrowthSystem.gain_exp(char, result["exp_gained"], state.get("growth_mode", "normal"))
@@ -1824,7 +1843,7 @@ class DeathModeEngine:
 
                 # 坏人路线：检查被击败的敌人是否是NPC，如果是则记录死亡
                 _killer = state.get("user_character", {}).get("name", "用户") if sender == "user" else char.get("name", "AI")
-                _killed_npcs = self._record_npc_kills(state, [e.get("name", "") for e in enemies_list if e.get("is_npc")], killer=_killer)
+                _killed_npcs = self._record_npc_kills(state, [e.get("name", "") for e in enemies_list], killer=_killer)
                 if _killed_npcs:
                     result["npcs_killed"] = _killed_npcs
 
@@ -1958,7 +1977,7 @@ class DeathModeEngine:
 
                 # 坏人路线：检查被击败的敌人是否是NPC，如果是则记录死亡
                 _killer = state.get("user_character", {}).get("name", "用户") if sender == "user" else char.get("name", "AI")
-                _killed_npcs = self._record_npc_kills(state, [e.get("name", "") for e in _enemies_now if e.get("is_npc")], killer=_killer)
+                _killed_npcs = self._record_npc_kills(state, [e.get("name", "") for e in _enemies_now], killer=_killer)
                 if _killed_npcs:
                     result["npcs_killed"] = _killed_npcs
 
@@ -2587,7 +2606,7 @@ class DeathModeEngine:
 
                     # 坏人路线：检查被击败的敌人是否是NPC，如果是则记录死亡
                     _killer = state.get("user_character", {}).get("name", "用户") if sender == "user" else char.get("name", "AI")
-                    _killed_npcs = self._record_npc_kills(state, [e.get("name", "") for e in enemies if e.get("is_npc")], killer=_killer)
+                    _killed_npcs = self._record_npc_kills(state, [e.get("name", "") for e in enemies], killer=_killer)
                     if _killed_npcs:
                         result["npcs_killed"] = _killed_npcs
 
@@ -2720,7 +2739,7 @@ class DeathModeEngine:
 
                         # 坏人路线：检查被击败的敌人是否是NPC，如果是则记录死亡
                         _killer = state.get("user_character", {}).get("name", "用户") if sender == "user" else char.get("name", "AI")
-                        _killed_npcs = self._record_npc_kills(state, [e.get("name", "") for e in enemies_list if e.get("is_npc")], killer=_killer)
+                        _killed_npcs = self._record_npc_kills(state, [e.get("name", "") for e in enemies_list], killer=_killer)
                         if _killed_npcs:
                             result["npcs_killed"] = _killed_npcs
                     else:
@@ -2777,7 +2796,7 @@ class DeathModeEngine:
 
                     # 坏人路线：检查被击败的敌人是否是NPC，如果是则记录死亡
                     _killer = state.get("user_character", {}).get("name", "用户") if sender == "user" else char.get("name", "AI")
-                    _killed_npcs = self._record_npc_kills(state, [e.get("name", "") for e in enemies_list if e.get("is_npc")], killer=_killer)
+                    _killed_npcs = self._record_npc_kills(state, [e.get("name", "") for e in enemies_list], killer=_killer)
                     if _killed_npcs:
                         result["npcs_killed"] = _killed_npcs
 
@@ -3525,11 +3544,15 @@ class DeathModeEngine:
                 if npc.name.lower() == _en_lower or npc.name.lower() == _bn_lower:
                     _target = npc
                     break
-            if not _target:
+            # 安全阀：调用点现在会传入全部敌人名（不再只传 is_npc 敌人），
+            # 若名字带"狼/守卫/骷髅"等刷新小怪词且未全名命中，跳过模糊匹配，
+            # 避免"灰狼"之类普通怪误伤同名NPC。
+            _is_mob_name = any(k in _bn_lower for k in REFRESHABLE_MOB_KEYWORDS)
+            if not _target and not _is_mob_name:
                 _sub = [n for n in _all if n.name.lower() and n.name.lower() in _bn_lower]
                 if _sub:
                     _target = max(_sub, key=lambda x: len(x.name))
-            if not _target and len(_bn_lower) >= 2:
+            if not _target and not _is_mob_name and len(_bn_lower) >= 2:
                 _sup = [n for n in _all if _bn_lower in n.name.lower()]
                 if _sup:
                     _target = min(_sup, key=lambda x: len(x.name))
@@ -3543,7 +3566,7 @@ class DeathModeEngine:
                 except Exception:
                     pass
             # 未匹配上已注册NPC的敌人一律视为普通怪物，不动态注册、不记录死亡。
-            # （敌人生成时已通过名称匹配给 is_npc 打标记，只有 is_npc=True 才会进入本方法）
+            # （调用点会传入全量敌人名，靠名称匹配兜底登记故事外被杀的NPC）
 
         if killed_npc_names:
             state["npc_system"] = self.npc_system.to_dict()
@@ -4067,6 +4090,7 @@ class DeathModeEngine:
             world_setting = state.get("world_setting", {})
 
             enemies = []
+            _npc_action_bound = False  # 整场只允许一次"按行动文本绑定NPC"，避免多个敌人绑成同一人
             for spot in spotted:
                 if not isinstance(spot, dict):
                     continue
@@ -4162,6 +4186,29 @@ class DeathModeEngine:
                             enemy["max_hp"] = int(enemy.get("max_hp", 50) * 1.5)
                             enemy["hp"] = enemy["max_hp"]
 
+                    # ④ 行动文本点名某个已登记NPC → 直接绑定该NPC。
+                    # 敌人名常被模型译成拼音/带称号（"Liu Sangeng"），靠名字匹配会漏，
+                    # 这里改成"用户说了要杀谁"为准，保证 is_npc 打得上、怜悯暂停能生效。
+                    if not enemy.get("is_npc") and not _npc_action_bound:
+                        _action_text = state.get("_current_action", "") or ""
+                        if any(k in _action_text.lower() for k in _ATTACK_INTENT_KW):
+                            _named_npc = self._npc_named_in_action(_action_text, state)
+                            if _named_npc is not None:
+                                _npc_name = _npc_field(_named_npc, "name", "")
+                                enemy["is_npc"] = True
+                                enemy["npc_id"] = _npc_field(_named_npc, "npc_id", "")
+                                enemy["name"] = _npc_name or enemy.get("name", "NPC")
+                                _lvl = int(_npc_field(_named_npc, "level", 1) or 1)
+                                _mhp = int(_npc_field(_named_npc, "max_hp", 50) or 50)
+                                enemy["level"] = _lvl
+                                enemy["max_hp"] = _mhp
+                                enemy["hp"] = _mhp
+                                enemy["attack_power"] = max(
+                                    int(enemy.get("attack_power", 10)), int(8 + _lvl * 3))
+                                enemy["defense_power"] = max(
+                                    int(enemy.get("defense_power", 5)), int(4 + _lvl * 2))
+                                _npc_action_bound = True
+
                     enemies.append(enemy)
             if enemies:
                 # 清理 spotted_enemies（已实体化）
@@ -4169,6 +4216,38 @@ class DeathModeEngine:
                 return enemies
         # 没有 spotted → 走原逻辑
         return self._generate_enemies(state, risk_level, wild_count=wild_count)
+
+    @staticmethod
+    def _npc_named_in_action(action_text: str, state: Dict):
+        """在行动文本里找出被点名的已登记NPC；多个时取离攻击词最近的那个。
+
+        这样"干掉柳三更"即使敌人生成成拼音名 "Liu Sangeng" 也能正确绑定，
+        避免把剧情NPC当野怪直接打死。
+        """
+        npc_system = state.get("npc_system") or {}
+        npcs = npc_system.get("npcs") or {}
+        if not npcs or not action_text:
+            return None
+
+        lower = action_text.lower()
+        kw_pos = [i for i in range(len(lower)) if any(lower.startswith(k, i) for k in _ATTACK_INTENT_KW)]
+        if not kw_pos:
+            return None
+
+        best, best_dist = None, 10 ** 9
+        npc_iter = npcs.values() if isinstance(npcs, dict) else npcs
+        for npc in npc_iter:
+            name = str(_npc_field(npc, "name", "") or "").strip()
+            if not name or not _npc_field(npc, "alive", True):
+                continue
+            idx = action_text.find(name)
+            while idx >= 0:
+                dist = min(abs(idx - p) for p in kw_pos)
+                if dist < best_dist:
+                    best, best_dist = npc, dist
+                idx = action_text.find(name, idx + 1)
+        # 只在名字确实挨着攻击词时才算（隔太远多半只是顺口提到）
+        return best if best is not None and best_dist <= 12 else None
 
     @staticmethod
     def _scale_enemy(enemy: dict, factor: float) -> None:
@@ -4493,6 +4572,28 @@ class DeathModeEngine:
                     wm.save_region(world_id, _r1)
             except Exception:
                 pass
+
+        # 行动文本点名了已登记NPC → 把这场遭遇的首个敌人绑定成该NPC。
+        # 没有这一步时，随机遭遇全是野怪，剧情NPC永远不会带 is_npc 标记，
+        # 也就永远不会触发"是否给予致命一击"。
+        _action_text = state.get("_current_action", "") or ""
+        if enemies and _action_text and any(k in _action_text.lower() for k in _ATTACK_INTENT_KW):
+            _named_npc = self._npc_named_in_action(_action_text, state)
+            if _named_npc is not None:
+                _target_enemy = next((e for e in enemies if not e.get("is_npc")), None)
+                if _target_enemy is not None:
+                    _lvl = int(_npc_field(_named_npc, "level", 1) or 1)
+                    _mhp = int(_npc_field(_named_npc, "max_hp", 50) or 50)
+                    _target_enemy["is_npc"] = True
+                    _target_enemy["npc_id"] = _npc_field(_named_npc, "npc_id", "")
+                    _target_enemy["name"] = _npc_field(_named_npc, "name", "") or _target_enemy.get("name", "NPC")
+                    _target_enemy["level"] = _lvl
+                    _target_enemy["max_hp"] = _mhp
+                    _target_enemy["hp"] = _mhp
+                    _target_enemy["attack_power"] = max(
+                        int(_target_enemy.get("attack_power", 10)), int(8 + _lvl * 3))
+                    _target_enemy["defense_power"] = max(
+                        int(_target_enemy.get("defense_power", 5)), int(4 + _lvl * 2))
 
         return enemies
 
@@ -5142,7 +5243,7 @@ class DeathModeEngine:
                     if dot.get("remaining", 0) > 0:
                         dot["remaining"] -= 1
                         dot_dmg = int(dot.get("value", 1))
-                        e["hp"] = max(0, e.get("hp", 0) - dot_dmg)
+                        CombatSystem._apply_hp_loss(e, dot_dmg)
                         label = dot.get("label") or dot.get("source", "")
                         round_log.append(f"🔥 {e.get('name', '?')}受到「{label}」持续伤害{dot_dmg}点")
                     if dot.get("remaining", 0) <= 0:
@@ -5566,8 +5667,9 @@ class DeathModeEngine:
             # ── 坏人路线·NPC怜悯暂停：有名字的NPC敌人HP≤20%时停止战斗 ──
             # 用户需明确说"杀死/处决/了结"才执行最后一击，避免误杀剧情NPC
             _npc_low_hp = [e for e in enemies if e.get("is_npc") and e.get("hp", 0) > 0
-                           and e.get("hp", 0) / max(1, e.get("max_hp", 1)) <= 0.2]
-            if _npc_low_hp and not state.get("_npc_finish_blow"):
+                           and (e.get("hp", 0) / max(1, e.get("max_hp", 1)) <= 0.2
+                                or e.get("_npc_mercy_saved"))]
+            if _npc_low_hp:
                 _npc_names = "、".join(e.get("name", "?") for e in _npc_low_hp)
                 total_combat_log.append(f"💔 {_npc_names}已身受重伤，摇摇欲坠（HP≤20%）——是否给予致命一击？")
                 state["npc_mercy_pause"] = {

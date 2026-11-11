@@ -574,13 +574,13 @@ class CombatSystem:
                 # 护盾被击破，移除字段
                 defender.pop("shield", None)
 
-        # 扣血（兼容两种格式）
+        # 扣血（兼容两种格式；NPC 致死一击会留 1 HP 等确认）
         if isinstance(defender, CombatEntity):
-            defender.hp = max(0, defender.hp - final_damage)
+            CombatSystem._apply_hp_loss(defender, final_damage)
             if target_part and part_injury_severity > 0 and final_damage > 0:
                 defender.apply_injury(target_part, part_injury_severity)
         elif isinstance(defender, dict):
-            defender["hp"] = max(0, defender.get("hp", 0) - final_damage)
+            CombatSystem._apply_hp_loss(defender, final_damage)
 
         # 加攻击者重量减益到闪避
         if isinstance(attacker, dict):
@@ -631,12 +631,37 @@ class CombatSystem:
     @staticmethod
     def _add_hp(entity, amount: int):
         """增/减生命（兼容 Dict 与 CombatEntity），结果限制在 [0, max_hp]"""
+        if amount < 0:
+            CombatSystem._apply_hp_loss(entity, -amount)
+            return
         if isinstance(entity, dict):
             mx = entity.get("max_hp", 50) or 50
             entity["hp"] = max(0, min(mx, entity.get("hp", 0) + amount))
         else:
             mx = entity.max_hp or 50
             entity.hp = max(0, min(mx, entity.hp + amount))
+
+    @staticmethod
+    def _apply_hp_loss(entity, amount: int):
+        """扣血（关键保护）：剧情NPC 在玩家/同伴未确认的情况下不会被一击打死。
+
+        以前只在小回合结束时检查 HP≤20%，一次技能/暴击从 20% 以上直接打到 0
+        会跳过"是否给予致命一击"的确认。这里把致死一击停在 1 HP，并打上
+        _npc_mercy_saved 标记，交给 death_mode 的怜悯暂停流程处理。
+        """
+        if amount <= 0:
+            return
+        if isinstance(entity, dict):
+            hp = int(entity.get("hp", 0))
+            if (entity.get("is_npc") and hp > 0
+                    and not entity.get("_npc_kill_confirmed")
+                    and hp - amount <= 0):
+                entity["hp"] = 1
+                entity["_npc_mercy_saved"] = True
+                return
+            entity["hp"] = max(0, hp - amount)
+        else:
+            entity.hp = max(0, entity.hp - amount)
 
     @staticmethod
     def _equipment_enchant_effects(entity) -> List[Dict]:
@@ -723,10 +748,7 @@ class CombatSystem:
                     if others:
                         other = random.choice(others)
                         splash = max(1, int(damage * strength))
-                        if isinstance(other, dict):
-                            other["hp"] = max(0, other.get("hp", 0) - splash)
-                        else:
-                            other.hp = max(0, other.hp - splash)
+                        CombatSystem._apply_hp_loss(other, splash)
                         logs.append(f"⚡「{ename}」溅射！{CombatSystem._get_name(other)}受到{splash}点伤害")
             # 狂怒 / 龙威：暴击时追加爆发
             elif etype == "wrath" and atk_result.get("crit"):
