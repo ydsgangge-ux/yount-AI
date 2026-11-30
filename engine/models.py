@@ -240,24 +240,34 @@ class PersonalityCore:
         obj.core_belief = d.get("core_belief", "")
         return obj
 
+    # 维度前缀：前缀表所属领域，不表程度，避免"求新/关心"这类词跨维度歧义
+    _TRAIT_PREFIX = {
+        "openness": "思维", "conscientiousness": "做事", "extraversion": "社交",
+        "agreeableness": "待人", "neuroticism": "情绪", "rationality": "判断",
+        "empathy": "情感", "curiosity": "求知",
+    }
+
+    # 8 个维度 → 每个整数分一个独立词（不用程度词）；4~6 分为中性，不输出
+    _TRAIT_WORDS = {
+        "openness":          {0: "务实", 1: "守成", 2: "传统", 3: "审慎", 7: "求新", 8: "尝鲜", 9: "想象", 10: "前卫"},
+        "conscientiousness": {0: "随性", 1: "散漫", 2: "粗放", 3: "即兴", 7: "守时", 8: "条理", 9: "自律", 10: "严谨"},
+        "extraversion":      {0: "沉默", 1: "寡言", 2: "内敛", 3: "慢热", 7: "健谈", 8: "活跃", 9: "热情", 10: "张扬"},
+        "agreeableness":     {0: "强硬", 1: "好胜", 2: "尖锐", 3: "直率", 7: "随和", 8: "体贴", 9: "包容", 10: "温顺"},
+        "neuroticism":       {0: "镇定", 1: "沉稳", 2: "平和", 3: "淡然", 7: "敏感", 8: "多虑", 9: "焦虑", 10: "焦躁"},
+        "rationality":       {0: "冲动", 1: "直觉", 2: "感性", 3: "凭经验", 7: "分析", 8: "逻辑", 9: "推演", 10: "实证"},
+        "empathy":           {0: "冷淡", 1: "疏离", 2: "客观", 3: "克制", 7: "关心", 8: "体谅", 9: "共鸣", 10: "细腻"},
+        "curiosity":         {0: "无感", 1: "淡漠", 2: "安分", 3: "观望", 7: "提问", 8: "探寻", 9: "钻研", 10: "痴迷"},
+    }
+
     def to_prompt_description(self) -> str:
-        """转换为给A层使用的人格描述"""
-        trait_desc = []
-        t = self.traits
-        if t.get("openness", 5) >= 7:
-            trait_desc.append("思维开放、喜欢新想法")
-        if t.get("extraversion", 5) >= 7:
-            trait_desc.append("外向活跃、善于表达")
-        elif t.get("extraversion", 5) <= 3:
-            trait_desc.append("内敛安静、话不多但有深度")
-        if t.get("empathy", 5) >= 7:
-            trait_desc.append("共情能力强、细腻敏感")
-        if t.get("rationality", 5) >= 7:
-            trait_desc.append("理性分析、逻辑清晰")
-        if t.get("curiosity", 5) >= 7:
-            trait_desc.append("好奇心旺盛、喜欢探索")
-        if t.get("neuroticism", 5) >= 7:
-            trait_desc.append("情绪波动较大、容易焦虑")
+        """转换为给 A 层使用的人格描述（维度前缀 + 每分一词，4~6 分留白）"""
+        words = []
+        for key, table in self._TRAIT_WORDS.items():
+            score = int(float(self.traits.get(key, 5.0)) + 0.5)
+            score = max(0, min(10, score))
+            word = table.get(score)
+            if word:
+                words.append(f"{self._TRAIT_PREFIX[key]}{word}")
 
         # 深层思维放最前面，最高优先级
         core_block = ""
@@ -268,15 +278,18 @@ class PersonalityCore:
                 f"（这是你最底层的信念，任何推理和回应都不能违背它）\n\n"
             )
 
+        # 禁忌与敏感话题合并，避免空行浪费 token
+        avoid = list(self.taboos) + list(self.sensitivities)
+        avoid_line = f"\n回避话题：{'、'.join(avoid)}" if avoid else ""
+
         desc = f"""{core_block}【人格档案】
 姓名：{self.name}，{self.age}岁，{self.gender}
-性格特征：{', '.join(trait_desc) if trait_desc else '普通人格'}
+性格：{'、'.join(words) if words else '均衡'}
 说话风格：{self.speech_style}
 价值观：{', '.join(self.values) if self.values else '未特别设定'}
 兴趣爱好：{', '.join(self.interests) if self.interests else '未设定'}
 人生观：{self.worldview if self.worldview else '未设定'}
-核心经历：{'; '.join(self.key_experiences) if self.key_experiences else '无特别记录'}
-特别敏感的话题：{', '.join(self.sensitivities) if self.sensitivities else '无'}"""
+核心经历：{'; '.join(self.key_experiences) if self.key_experiences else '无特别记录'}{avoid_line}"""
         return desc
 
 
