@@ -8,7 +8,7 @@ from pathlib import Path
 
 # ── 路径 ──────────────────────────────────────────
 APP_NAME    = "AGI 认知助手"
-APP_VERSION = "1.0.0.1"
+APP_VERSION = "1.0.0.2"
 
 # 数据目录（跨平台）
 if sys.platform == "win32":
@@ -26,7 +26,9 @@ LOG_FILE         = DATA_ROOT / "agi.log"
 # ── 默认配置 ──────────────────────────────────────
 DEFAULT_CONFIG = {
     "api_key":           "",
-    "api_provider":      "deepseek",        # "deepseek" | "ollama"
+    "api_provider":      "deepseek",        # "deepseek" | "ollama" | "custom" ...
+    "custom_base_url":   "",                # 自定义模型（OpenAI 兼容）接口地址
+    "llm_model":         "",                # 当前选中的模型名（自定义模型也用它）
     "ollama_url":        "http://localhost:11434",
     "ollama_model":      "qwen2.5:7b",
     "hotkey_activate":   "ctrl+shift+space",

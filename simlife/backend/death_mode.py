@@ -1219,8 +1219,8 @@ class DeathModeEngine:
 
 
     def _eat_food_from_action(self, state: Dict, action: str, sender: str = "user") -> Optional[Dict]:
-        """对话触发"吃菜"：输入中提及料理/鱼名（如"吃清汤鱼片蘑菇"）时直接食用。
-        效果逻辑与 /api/death-mode/life-skills/eat 保持一致。
+        """对话触发"吃菜"：输入中提及料理/鱼名（如"吃清汤鱼片蘑菇"）或泛称（"吃鱼"）时直接食用。
+        效果逻辑与 /api/death-mode/life-skills/eat 保持一致；默认玩家与 AI 角色一起吃。
         """
         from simlife.backend import life_skills as LS
         ls = state.get("life_state")
@@ -1230,31 +1230,78 @@ class DeathModeEngine:
         ai_char = state.get("character", {})
         user_char = state.get("user_character")
 
-        # 在料理与鱼获中按名称匹配（要求数量>0）
-        food, source = None, None
-        for _src_key in ("foods", "fish_caught"):
-            for f in ls.get(_src_key, []):
-                if f.get("qty", 0) > 0 and f.get("name") and f["name"] in action:
-                    food, source = f, _src_key
-                    break
-            if food:
-                break
-        if not food:
+        # "吃药/丹药/药丸"等属于使用道具，不按食物处理，交给常规恢复/道具逻辑
+        if any(k in action for k in ("药", "丹", "丸", "剂")):
+            return None
+        # 含"吃"但并非进食的固定搭配，避免误拦截（吃力地爬、吃了一惊…）
+        if any(k in action for k in ("吃力", "吃惊", "吃醋", "吃亏", "吃官司", "吃紧",
+                                     "吃香", "吃透", "吃不消", "吃不准", "吃不开",
+                                     "吃瓜", "口吃", "吃饱", "吃好", "吃相", "吃喝",
+                                     "吃穿", "吃过")):
+            return None
+        # 疑问/评价类（"吃了感觉怎么样""好吃吗""味道如何"）是在问感受，不是让角色去吃东西
+        if any(k in action for k in ("怎么样", "如何", "好不好", "好吃", "味道", "感觉",
+                                     "吗", "呢", "？", "?")):
             return None
 
+        # 取出"吃"后面的目标短语，用于泛称匹配与提示
+        _eat_kws = ("吃掉", "食用", "进食", "享用", "尝尝", "吃", "eat")
+        _verb = max((k for k in _eat_kws if k in action), key=len, default="")
+        _target = action.replace(_verb, "", 1).strip(" 我的这那份点些了过着啦吧，,。.!！?？") if _verb else ""
+
+        # 候选：生活技能背包里的料理 + 鱼获（数量>0）
+        _cands = []
+        for _src_key in ("foods", "fish_caught"):
+            for f in ls.get(_src_key, []):
+                if f.get("qty", 0) > 0 and f.get("name"):
+                    _cands.append((_src_key, f))
+
+        food, source = None, None
+        # ① 全名精确匹配（多个命中取名字最长的，避免"鱼"吃掉"白条鱼"的歧义）
+        _exact = [(s, f) for s, f in _cands if f["name"] in action]
+        if _exact:
+            source, food = max(_exact, key=lambda x: len(x[1]["name"]))
+        elif _cands:
+            # ② 泛称匹配："吃鱼" → 任意鱼获；"吃面包/喝汤" → 名字含该词的料理
+            _pick = None
+            if _target:
+                _g = [(s, f) for s, f in _cands if _target in f["name"] or f["name"] in _target]
+                if _g:
+                    _pick = max(_g, key=lambda x: x[1].get("qty", 0))
+                elif _target in ("鱼", "鱼儿", "鱼肉", "鲜鱼", "鱼获"):
+                    _fish = [(s, f) for s, f in _cands if s == "fish_caught"]
+                    if _fish:
+                        _pick = max(_fish, key=lambda x: x[1].get("qty", 0))
+            # ③ 只说了"吃点东西/随便吃点" → 优先料理，其次鱼获
+            if _pick is None and not _target:
+                _pick = _cands[0]
+            if _pick:
+                source, food = _pick
+
+        if not food:
+            # 生活技能背包里没匹配到：如实列出已有食物/鱼，而不是让叙事乱说"背包中没有"
+            _avail = [f"{f['name']}×{f.get('qty', 0)}" for s, f in _cands]
+            if _avail:
+                msg = f"生活技能背包里没有「{_target or '这道菜'}」。现在有：{'、'.join(_avail)}。"
+            else:
+                msg = "生活技能背包里没有现成的食物或鱼获，先去烹饪或钓鱼吧。"
+            return {"narrative": msg, "in_combat": False, "message": msg}
+
         name = food["name"]
-        # 判定食用对象：一起食用 > 明确提到AI/用户 > 按发言方
+        # 判定食用对象：明确"一起"或默认都 → 玩家与AI一起吃；明确单独/只给AI时才区分
         _want_both = user_char and any(k in action for k in ("一起", "分食", "都吃", "share"))
+        _alone = any(k in action for k in ("我自己", "单独", "一个人吃", "独自吃", "只我"))
         _mentions_ai = bool(ai_char.get("name")) and ai_char["name"] in action
-        _mentions_user = bool(user_char) and (user_char.get("name", "") in action or ("我" in action and sender == "user"))
+        _mentions_user = bool(user_char) and bool(user_char.get("name")) and user_char["name"] in action
         if _want_both:
             target = "both"
+        elif _alone:
+            target = "user"
         elif _mentions_ai and not _mentions_user:
             target = "ai"
-        elif _mentions_user and not _mentions_ai:
-            target = "user"
         else:
-            target = "ai" if sender == "ai" else "user"
+            # 默认和 AI 角色一起吃（本作是双人同行玩法），不再只让玩家一个人吃
+            target = "both" if user_char else "ai"
 
         # 扣除一份
         food["qty"] -= 1

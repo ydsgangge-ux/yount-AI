@@ -610,13 +610,22 @@ PROVIDER_INFO = {
         "default_model": "qwen2.5:7b",
         "thinking_capable": False,
     },
+    "custom": {
+        "name": "自定义模型（OpenAI 兼容）",
+        "url":  "",
+        # 模型名由用户在设置页直接填写，接口地址用 custom_base_url
+        "models": [],
+        "default_model": "",
+        "thinking_capable": False,
+    },
 }
 
 
 def create_client(api_key: str = None, provider: str = "deepseek",
                   model: str = None,
                   ollama_model: str = "qwen2.5:7b",
-                  ollama_url: str = "http://localhost:11434") -> object:
+                  ollama_url: str = "http://localhost:11434",
+                  custom_base_url: str = "") -> object:
 
     info = PROVIDER_INFO.get(provider, {})
     effective_model = model or info.get("default_model", "")
@@ -628,6 +637,16 @@ def create_client(api_key: str = None, provider: str = "deepseek",
         else:
             print(f"⚠️  Ollama not running ({ollama_url}), run: ollama serve")
         return client
+
+    # 自定义模型：任意 OpenAI 兼容接口，Base URL 与模型名均由用户填写
+    if provider == "custom":
+        base = (custom_base_url or "").strip()
+        if not base or not effective_model:
+            print("⚠️  自定义模型需要配置接口地址和模型名，使用 Mock 模式")
+            return MockClient()
+        print(f"✅ 自定义模型 configured ({effective_model} @ {base})")
+        # 本地/自建服务可能不校验 Key，允许留空
+        return OpenAICompatClient(api_key or "not-needed", base, effective_model)
 
     if not api_key or api_key in ("", "YOUR_API_KEY_HERE"):
         print("⚠️  No API key configured, using Mock mode")

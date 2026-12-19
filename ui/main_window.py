@@ -1840,6 +1840,24 @@ class SettingsPage(QWidget):
         self._api_link_lbl.setStyleSheet("color:#58a6ff;font-size:11px;")
         api_lay.addWidget(self._api_link_lbl, 4, 1)
 
+        # ── 自定义模型（OpenAI 兼容接口）额外设置，仅选"自定义"时显示 ──
+        self._custom_widget = QWidget()
+        cu_lay = QGridLayout(self._custom_widget)
+        cu_lay.setContentsMargins(0, 0, 0, 0)
+        cu_lay.addWidget(QLabel("接口地址:"), 0, 0)
+        self._custom_base_url = QLineEdit(self._cfg.get("custom_base_url", ""))
+        self._custom_base_url.setPlaceholderText(
+            "https://your-endpoint/v1（OpenAI 兼容，填到 /v1 即可）"
+        )
+        cu_lay.addWidget(self._custom_base_url, 0, 1)
+        cu_hint = QLabel(
+            "模型名直接填在上方 Model 栏；API Key 用上方输入框（本地服务可留空）。"
+        )
+        cu_hint.setStyleSheet("color:#8b949e;font-size:11px;")
+        cu_hint.setWordWrap(True)
+        cu_lay.addWidget(cu_hint, 1, 0, 1, 2)
+        api_lay.addWidget(self._custom_widget, 5, 0, 1, 2)
+
         # ── 多模态模型配置（Vision）──
         from engine.vision_client import VISION_PROVIDER_INFO, check_vision_available
 
@@ -1931,7 +1949,7 @@ class SettingsPage(QWidget):
         ol_row.addWidget(self._ollama_status)
         ol_row.addStretch()
         ol_lay.addLayout(ol_row, 2, 1)
-        api_lay.addWidget(self._ollama_widget, 5, 0, 1, 2)
+        api_lay.addWidget(self._ollama_widget, 6, 0, 1, 2)
 
         self._on_provider_changed(self._provider.currentIndex())
 
@@ -2403,6 +2421,7 @@ class SettingsPage(QWidget):
         key = self._provider.itemData(idx) or "deepseek"
         info = PROVIDER_INFO.get(key, {})
         is_ollama = key == "ollama"
+        is_custom = key == "custom"
 
         # 更新模型列表
         self._model_combo.clear()
@@ -2410,6 +2429,11 @@ class SettingsPage(QWidget):
             self._model_combo.addItem(m)
         saved_model = self._cfg.get("llm_model") or info.get("default_model", "")
         self._model_combo.setCurrentText(saved_model)
+        # 自定义模型：Model 栏留空时给出输入提示
+        if is_custom and self._model_combo.lineEdit():
+            self._model_combo.lineEdit().setPlaceholderText(
+                "输入模型名，如 gpt-4o-mini / my-model"
+            )
 
         # 更新注册链接
         url = info.get("url", "")
@@ -2421,10 +2445,17 @@ class SettingsPage(QWidget):
         else:
             self._api_link_lbl.setText("")
 
-        # Ollama 额外设置显示/隐藏
+        # 自定义模型 / Ollama 额外设置显示/隐藏
+        if hasattr(self, "_custom_widget"):
+            self._custom_widget.setVisible(is_custom)
         self._ollama_widget.setVisible(is_ollama)
         self._api_key.setEnabled(not is_ollama)
-        self._api_key.setPlaceholderText("" if is_ollama else "Enter your API key")
+        if is_custom:
+            self._api_key.setPlaceholderText("自定义服务的 API Key（本地服务可留空）")
+        elif is_ollama:
+            self._api_key.setPlaceholderText("")
+        else:
+            self._api_key.setPlaceholderText("Enter your API key")
 
     def _on_vision_provider_changed(self, idx: int):
         from engine.vision_client import VISION_PROVIDER_INFO
@@ -2517,6 +2548,7 @@ class SettingsPage(QWidget):
         self._cfg["language"]          = lang_key
         self._cfg["api_key"]           = self._api_key.text().strip()
         self._cfg["llm_model"]         = self._model_combo.currentText().strip()
+        self._cfg["custom_base_url"]   = self._custom_base_url.text().strip()
         self._cfg["ollama_url"]        = self._ollama_url.text().strip()
         self._cfg["ollama_model"]      = self._ollama_model.text().strip()
         self._cfg["hotkey_activate"]   = self._hk_activate.text().strip()
@@ -2567,7 +2599,10 @@ class SettingsPage(QWidget):
 
         save_config(self._cfg)
         self.settings_changed.emit(self._cfg)
-        self._save_msg.setText("✅ 已保存（桌宠渲染方式已即时切换，其余重启后生效）")
+        if provider_key == "custom" and not self._cfg.get("custom_base_url"):
+            self._save_msg.setText("⚠️ 已保存，但自定义模型缺少接口地址，无法调用（请填写接口地址）")
+        else:
+            self._save_msg.setText("✅ 已保存（桌宠渲染方式已即时切换，其余重启后生效）")
         QTimer.singleShot(3000, lambda: self._save_msg.setText(""))
 
 
@@ -3431,6 +3466,7 @@ class CoderPage(QWidget):
                 model        = self._cfg.get("llm_model", None),
                 ollama_model = self._cfg.get("ollama_model", "qwen2.5:7b"),
                 ollama_url   = self._cfg.get("ollama_url", "http://localhost:11434"),
+                custom_base_url = self._cfg.get("custom_base_url", ""),
             )
         except Exception:
             pass

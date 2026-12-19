@@ -1716,8 +1716,10 @@ def get_llm_client(config: dict = None):
     provider = config.get("llm_provider", "") or main_cfg.get("api_provider", "deepseek")
     api_key = config.get("llm_api_key", "") or main_cfg.get("api_key", "")
     model = config.get("llm_model", None) or main_cfg.get("llm_model", None)
+    custom_base_url = config.get("custom_base_url", "") or main_cfg.get("custom_base_url", "")
 
-    return create_client(api_key=api_key, provider=provider, model=model)
+    return create_client(api_key=api_key, provider=provider, model=model,
+                         custom_base_url=custom_base_url)
 
 
 def _detect_work_style(occupation: str) -> str:

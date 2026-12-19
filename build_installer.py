@@ -20,7 +20,7 @@ from pathlib import Path
 
 # ── 配置 ──────────────────────────────────────────────
 APP_NAME = "AGI-Assistant"
-APP_VERSION = "1.0.0.1"
+APP_VERSION = "1.0.0.2"
 APP_PUBLISHER = "Yount-AI"
 
 PYTHON_VERSION = "3.13.7"          # 嵌入式 Python 版本
@@ -270,15 +270,18 @@ def step4_collect_project(app_root: Path):
     EXCLUDE_DIRS = {
         "__pycache__", ".git", ".idea", ".vscode", "venv", ".venv",
         "dist", "build", "build_installer", ".workbuddy", ".codebuddy",
-        "node_modules", "screenshot_*.png",
+        ".build_cache", ".trae", "node_modules",
     }
     EXCLUDE_FILES = {
         ".gitignore", ".gitattributes", "build.py", "build_installer.py",
         "main_patch.txt", "PROJECT_HANDOFF.md",
+        # 调试/临时脚本与图片（不进安装包）
+        "_inspect_db.py", "_test_assoc.py", "_check_quests.py", "_test_match.py",
+        "backend.jpg", "temp_search_result.jpg",
     }
     EXCLUDE_PATTERNS = [
         "*.pyc", "*.pyo", "*.pyd.bak", "*.log", "*.db",
-        "screenshot_*.png", "*.whl", "*.egg-info",
+        "screenshot_*.png", "*.whl", "*.egg-info", "*.bak*",
     ]
     EXCLUDE_PATHS = {
         # SimLife 运行时数据（用户首次启动生成）
@@ -309,6 +312,9 @@ def step4_collect_project(app_root: Path):
             return True
         # 排除特定子目录（按目录名匹配）
         if any(part in EXCLUDE_DIRS_BY_PART for part in rel_parts):
+            return True
+        # 排除备份目录（_backup_xxx 这类历史存档备份）
+        if any(part.startswith("_backup") for part in rel_parts):
             return True
         # 排除 VRM 大模型文件
         if path.suffix == ".vrm":
