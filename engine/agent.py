@@ -816,7 +816,9 @@ class ConsciousnessAgent:
                         img_path,
                         question=user_input or "描述这张图片",
                         api_key=cfg.get("api_key", ""),
-                        provider=cfg.get("api_provider", "openai")
+                        provider=cfg.get("api_provider", "openai"),
+                        base_url=cfg.get("custom_base_url", ""),
+                        model=cfg.get("llm_model", "")
                     )
                     if result.get("ok"):
                         file_context = f"【图片识别结果】\n{result['description']}"

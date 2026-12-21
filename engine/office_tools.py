@@ -456,10 +456,11 @@ def create_pdf(path: str, content: str, title: str = "") -> Dict:
 # ══════════════════════════════════════════
 
 def analyze_image(image_path: str, question: str = "",
-                  api_key: str = "", provider: str = "openai") -> Dict:
+                  api_key: str = "", provider: str = "openai",
+                  base_url: str = "", model: str = "") -> Dict:
     """
     用 LLM Vision API 分析图片
-    支持 OpenAI GPT-4V / Anthropic Claude / Google Gemini
+    支持 OpenAI GPT-4V / Anthropic Claude / Google Gemini / 自定义 OpenAI 兼容服务
     """
     import base64
 
@@ -477,6 +478,32 @@ def analyze_image(image_path: str, question: str = "",
     prompt = question or "请描述这张图片的内容，包括主要对象、场景、文字等关键信息。"
 
     try:
+        if provider == "custom":
+            # 自定义 OpenAI 兼容服务（llama.cpp / LM Studio / vLLM 等）
+            if not base_url:
+                return {"ok": False, "error": "自定义模型缺少 Base URL，请先在模型设置中填写"}
+            import urllib.request
+            payload = json.dumps({
+                "model": model or "gpt-4o-mini",
+                "messages": [{
+                    "role": "user",
+                    "content": [
+                        {"type": "image_url",
+                         "image_url": {"url": f"data:{media_type};base64,{img_b64}"}},
+                        {"type": "text", "text": prompt}
+                    ]
+                }],
+                "max_tokens": 1000
+            }).encode()
+            req = urllib.request.Request(
+                f"{base_url.rstrip('/')}/chat/completions", data=payload,
+                headers={"Content-Type": "application/json",
+                         "Authorization": f"Bearer {api_key or 'not-needed'}"}
+            )
+            with urllib.request.urlopen(req, timeout=60) as r:
+                data = json.loads(r.read())
+            return {"ok": True, "description": data["choices"][0]["message"]["content"]}
+
         if provider in ("openai", "deepseek"):
             # OpenAI Vision 格式
             import urllib.request

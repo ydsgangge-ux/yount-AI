@@ -640,7 +640,10 @@ def create_client(api_key: str = None, provider: str = "deepseek",
 
     # 自定义模型：任意 OpenAI 兼容接口，Base URL 与模型名均由用户填写
     if provider == "custom":
-        base = (custom_base_url or "").strip()
+        base = (custom_base_url or "").strip().rstrip("/")
+        # 用户可能直接粘贴了完整的 /chat/completions 地址，统一裁到 Base URL
+        if base.endswith("/chat/completions"):
+            base = base[: -len("/chat/completions")]
         if not base or not effective_model:
             print("⚠️  自定义模型需要配置接口地址和模型名，使用 Mock 模式")
             return MockClient()

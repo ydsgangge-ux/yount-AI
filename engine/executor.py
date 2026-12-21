@@ -343,11 +343,29 @@ class BLayerExecutor:
         返回 content block 列表
         """
         from engine.llm_client import (
-            OllamaClient, DeepSeekClient, OpenAIClient, GroqClient,
+            OllamaClient, OpenAICompatClient,
+            DeepSeekClient, OpenAIClient, GroqClient,
             ClaudeClient, GeminiClient,
             QwenClient, ZhipuClient, DoubaoClient, KimiClient,
             BaiduClient, SparkClient, MimoClient,
         )
+        # 自定义模型（用户填 Base URL + 模型名）：用精确类型判断，避免干扰各家子类
+        if type(self.llm) is OpenAICompatClient:
+            base = (getattr(self.llm, "base_url", "") or "").lower()
+            # llama.cpp / LM Studio 等本地服务的原生 function calling 支持不稳定，
+            # 直接走 ReAct（工具描述内嵌 prompt），避免 400 或工具不触发
+            if any(h in base for h in ("localhost", "127.0.0.1", "0.0.0.0", "[::1]")):
+                return self._call_react_tools(messages, system, tools, max_tokens)
+            blocks = self._call_openai_tools(messages, system, tools, max_tokens)
+            # 远程端点不支持 tools 字段时，自动降级为 ReAct 重试一次
+            if blocks and blocks[0].get("type") == "text":
+                txt = blocks[0].get("text", "")
+                low = txt.lower()
+                if "API调用失败" in txt and any(k in low for k in (
+                        "tool", "function", "400", "422", "not support", "unsupported")):
+                    self._log("兼容", "该接口不支持原生工具调用，降级为 ReAct 模式")
+                    return self._call_react_tools(messages, system, tools, max_tokens)
+            return blocks
         # OpenAI 兼容格式（DeepSeek / OpenAI / Groq / 国产大模型）
         _openai_compat = (
             DeepSeekClient, OpenAIClient, GroqClient,
