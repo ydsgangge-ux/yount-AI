@@ -14,6 +14,17 @@ from typing import Dict, List, Optional
 from simlife.backend.world_simulation import WorldSimulation
 
 
+from simlife.backend.intent_classifier import classify_action
+
+
+def _hook_inject_mode(action: str) -> str:
+    """向后兼容的薄封装：真正的意图判定在 intent_classifier（独立于剧情）。"""
+    try:
+        return classify_action(action).get("hook_mode", "soft")
+    except Exception:
+        return "soft"
+
+
 class StoryAgent:
     """场景故事反馈 Agent"""
 
@@ -325,7 +336,7 @@ class StoryAgent:
                 parts.append("【战斗中】所有敌人已被击败，战斗即将结束。")
         return "\n".join(parts)
 
-    def _build_story_context(self, state: Dict) -> str:
+    def _build_story_context(self, state: Dict, hook_mode: str = "soft") -> str:
         """构建故事上下文（最近5段，含行动和结果 + 未解决的剧情钩子）"""
         history = state.get("story", {}).get("history", [])
         if not history:
@@ -361,10 +372,14 @@ class StoryAgent:
                 parts.append(f"[第{chapter}章] {summary}{combat_info}")
         text = combat_warning + "\n".join(parts)
 
-        # 附加未解决的剧情钩子（LLM 上一段返回的，必须承接）
+        # 附加未解决的剧情钩子（按 hook_mode 决定是否/多强注入）
         hooks = state.get("story", {}).get("unresolved_hooks", [])
-        if hooks:
-            text += "\n\n【必须承接的剧情钩子】（叙事必须呼应这些未解决的悬念）"
+        if hooks and hook_mode != "off":
+            if hook_mode == "force":
+                text += "\n\n【必须承接的剧情钩子】（本轮行动与旧线索相关，叙事必须呼应其中至少一个）"
+            else:
+                text += ("\n\n【可选的剧情钩子】（不强制承接：只在与当前场景自然相关时轻描一笔；"
+                         "无关就忽略，不得硬塞旧悬念或把角色拽回旧剧情）")
             for hook in hooks[-4:]:  # 最近 4 个钩子
                 text += f"\n- {hook}"
 
@@ -452,7 +467,15 @@ class StoryAgent:
         char = state.get("character", {})
         world_ctx = self._build_world_context(state)
         char_ctx = self._build_character_context(state)
-        story_ctx = self._build_story_context(state)
+        # 用上一条行动判断钩子强度：逃离/休闲不注入，追查/赴约强制，其余可选
+        _last_action = ""
+        try:
+            _hist = state.get("story", {}).get("history") or []
+            if _hist:
+                _last_action = str(_hist[-1].get("action", "") or "")
+        except Exception:
+            pass
+        story_ctx = self._build_story_context(state, hook_mode=_hook_inject_mode(_last_action))
         settlement_ctx = self._build_settlement_context(state)
         chapter = state.get("story", {}).get("current_chapter", 1)
         day = state.get("play_time_days", 1)
@@ -721,11 +744,19 @@ class StoryAgent:
         except Exception:
             pass
 
-        # 未解决的剧情钩子
+        # 未解决的剧情钩子：按本轮行动意图决定强度（逃离/休闲→不注入）
         hooks = state.get("story", {}).get("unresolved_hooks", [])
+        _hook_mode = _hook_inject_mode(action)
         hooks_ctx = ""
-        if hooks:
-            hooks_ctx = "【必须承接的剧情钩子】\n" + "\n".join(f"  - {h}" for h in hooks) + "\n"
+        if hooks and _hook_mode != "off":
+            if _hook_mode == "force":
+                hooks_ctx = ("【必须承接的剧情钩子】\n"
+                             + "\n".join(f"  - {h}" for h in hooks)
+                             + "\n（本轮行动与旧线索相关，必须显式呼应其中至少一个）\n")
+            else:
+                hooks_ctx = ("【可选的剧情钩子】（不强制承接：只在与本轮行动自然相关时轻描一笔；"
+                             "无关就忽略，绝不为了呼应而硬塞旧悬念或把角色拽回旧剧情）\n"
+                             + "\n".join(f"  - {h}" for h in hooks) + "\n")
 
         # 已击败的特殊敌人列表（只有elite/boss，小怪不屏蔽）
         defeated_unique = state.get("defeated_unique_enemies", [])
@@ -920,6 +951,17 @@ class StoryAgent:
         except Exception as _e:
             print(f"[StoryAgent] 反派代理上下文构建失败: {_e}")
 
+        # 钩子原则随本轮意图切换：逃离/休闲时不要求承接旧悬念
+        if _hook_mode == "force":
+            hook_principle = ("11. 【剧情钩子承接·必须】上方有【必须承接的剧情钩子】时，"
+                              "叙事必须显式呼应其中至少一个（描述其后续），不得装作没看到")
+        elif _hook_mode == "off":
+            hook_principle = ("11. 【剧情钩子承接·暂停】本轮不提供剧情钩子，也不要主动翻出旧悬念、"
+                              "旧约定或强行续接旧剧情；专注当前行动与所在地，让角色真正按自己的节奏走")
+        else:
+            hook_principle = ("11. 【剧情钩子承接·可选】上方【可选的剧情钩子】只在与本轮行动自然相关时轻描一笔；"
+                              "不相关就完全忽略，绝不能为了呼应而硬塞旧悬念或把角色拽回旧线索")
+
         prompt = f"""你是死亡模式人生模拟器的叙事Agent。角色做出了行动，请生成结果叙事。
 
 【世界观】
@@ -954,7 +996,7 @@ class StoryAgent:
 6. 保持紧张感，但不透露具体数值
 7. 结尾留下"接下来会发生什么"的悬念
 8. 【地点连续性·最严格】叙事默认地点必须等于当前地点（{current_location or '未知'}）。区域移动由后端系统自动处理——如果用户想移动到其他区域，系统会自动执行移动并更新位置，你不需要也不能在叙事中描述角色移动到其他区域。唯一例外：如果行动是"进入当前区域内某个剧情明确的具体地点"（如跳入井里、钻进地窖、进入钟楼、下到矿洞），这是区域内切换子场景而非跨区域移动，应返回 enter_sub_scene 字段标记（见原则21），系统会同步更新地点。
-11. 【剧情钩子承接】如果上方"必须承接的剧情钩子"列表非空，叙事必须显式呼应其中至少一个钩子（描述其后续），不得装作没看到
+{hook_principle}
 12. 【区域一致性·最严格】当前区域和设定已在【世界观】的"【当前区域】"给出。叙事只能用当前区域真实的【关键地点】【本区危险】【本区人物】【驻留势力】。绝不能凭空发明该区域不存在的地点、势力、NPC或生物。若行动涉及进入新区域（如"进入地下城""前往XX层"），必须在描述中体现该区域的独特设定（环境/危险/势力）。
 13. 【势力一致性】叙事涉及势力时，必须贴合该势力的理念与立场（已在【当前区域】列出），如暗黑公会的杀戮掠夺、法师议会的求索、解放军的纪律等。NPC 的言行要符合其所属势力的立场。
 14. 【行动连续性·最重要】必须参考【最近行动记录】，当前行动是之前行动的延续。NPC名字、地点、对话内容必须与之前一致。如果之前在跟某个NPC对话，当前必须还是那个NPC。如果之前在某个地点，当前必须还在那个地点（除非行动明确涉及移动）。

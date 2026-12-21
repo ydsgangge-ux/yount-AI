@@ -1248,43 +1248,66 @@ class DeathModeEngine:
         _eat_kws = ("吃掉", "食用", "进食", "享用", "尝尝", "吃", "eat")
         _verb = max((k for k in _eat_kws if k in action), key=len, default="")
         _target = action.replace(_verb, "", 1).strip(" 我的这那份点些了过着啦吧，,。.!！?？") if _verb else ""
+        if _target in ("东西", "什么", "食物", "吃的", "点东西", "一点", "点儿"):
+            _target = ""
 
-        # 候选：生活技能背包里的料理 + 鱼获（数量>0）
+        # 候选①：生活技能背包里的料理 + 鱼获
         _cands = []
         for _src_key in ("foods", "fish_caught"):
             for f in ls.get(_src_key, []):
                 if f.get("qty", 0) > 0 and f.get("name"):
                     _cands.append((_src_key, f))
 
+        # 候选②：共享背包里"看起来能吃"的物品（剧情食物如烤肉/胡饼没有数值效果）
+        _FOOD_WORDS = ("肉", "饼", "面包", "饭", "汤", "粥", "菜", "果", "蛋", "奶",
+                       "干粮", "馒头", "包子", "糕", "酒", "茶", "鱼", "鸡", "鸭",
+                       "烤", "炖", "烧", "面")
+        _NOT_FOOD_TYPES = ("weapon", "outfit", "armor", "accessory", "shield")
+        _shared_cands = []
+        for it in state.get("shared_inventory", []) or []:
+            if not isinstance(it, dict):
+                continue
+            if it.get("type") in _NOT_FOOD_TYPES:
+                continue
+            _n = str(it.get("name") or "")
+            if not _n:
+                continue
+            if int(it.get("qty", it.get("count", 1)) or 0) <= 0:
+                continue
+            if any(w in _n for w in _FOOD_WORDS):
+                _shared_cands.append(("shared_inventory", it))
+
+        _all_cands = _cands + _shared_cands
         food, source = None, None
-        # ① 全名精确匹配（多个命中取名字最长的，避免"鱼"吃掉"白条鱼"的歧义）
-        _exact = [(s, f) for s, f in _cands if f["name"] in action]
+        # ① 全名精确匹配（多个命中取名字最长的）
+        _exact = [(s, f) for s, f in _all_cands if str(f["name"]) in action]
         if _exact:
-            source, food = max(_exact, key=lambda x: len(x[1]["name"]))
-        elif _cands:
-            # ② 泛称匹配："吃鱼" → 任意鱼获；"吃面包/喝汤" → 名字含该词的料理
+            source, food = max(_exact, key=lambda x: len(str(x[1]["name"])))
+        elif _all_cands:
             _pick = None
             if _target:
-                _g = [(s, f) for s, f in _cands if _target in f["name"] or f["name"] in _target]
+                _g = [(s, f) for s, f in _all_cands
+                      if _target in str(f["name"]) or str(f["name"]) in _target]
                 if _g:
-                    _pick = max(_g, key=lambda x: x[1].get("qty", 0))
+                    _pick = max(_g, key=lambda x: int(x[1].get("qty", x[1].get("count", 1)) or 0))
                 elif _target in ("鱼", "鱼儿", "鱼肉", "鲜鱼", "鱼获"):
                     _fish = [(s, f) for s, f in _cands if s == "fish_caught"]
                     if _fish:
                         _pick = max(_fish, key=lambda x: x[1].get("qty", 0))
-            # ③ 只说了"吃点东西/随便吃点" → 优先料理，其次鱼获
+            # ③ 只说了"吃点东西/随便吃点" → 优先料理，其次共享背包
             if _pick is None and not _target:
-                _pick = _cands[0]
+                _pick = _all_cands[0]
             if _pick:
                 source, food = _pick
 
         if not food:
-            # 生活技能背包里没匹配到：如实列出已有食物/鱼，而不是让叙事乱说"背包中没有"
-            _avail = [f"{f['name']}×{f.get('qty', 0)}" for s, f in _cands]
+            # 两类背包都没匹配到：如实列出，而不是让叙事乱说"背包中没有"
+            _avail = [f"{f['name']}×{int(f.get('qty', f.get('count', 1)) or 0)}"
+                      for s, f in _all_cands]
             if _avail:
-                msg = f"生活技能背包里没有「{_target or '这道菜'}」。现在有：{'、'.join(_avail)}。"
+                msg = f"背包里没有「{_target or '这道菜'}」。现在能吃/能用的有：{'、'.join(_avail)}。"
             else:
-                msg = "生活技能背包里没有现成的食物或鱼获，先去烹饪或钓鱼吧。"
+                msg = "背包里没有现成的食物或鱼获，先去烹饪、钓鱼，或找人要点吃的吧。"
             return {"narrative": msg, "in_combat": False, "message": msg}
 
         name = food["name"]
@@ -1303,10 +1326,20 @@ class DeathModeEngine:
             # 默认和 AI 角色一起吃（本作是双人同行玩法），不再只让玩家一个人吃
             target = "both" if user_char else "ai"
 
-        # 扣除一份
-        food["qty"] -= 1
-        if food["qty"] <= 0:
-            ls[source].remove(food)
+        # 扣除一份（共享背包与生活技能背包分开处理）
+        _qty = int(food.get("qty", food.get("count", 1)) or 1) - 1
+        food["qty"] = _qty
+        if _qty <= 0:
+            if source == "shared_inventory":
+                state["shared_inventory"] = [i for i in (state.get("shared_inventory") or []) if i is not food]
+            else:
+                ls[source].remove(food)
+
+        # 共享背包的剧情食物没有数值效果 → 给一个基础回复
+        if source == "shared_inventory" and not food.get("buff") and not food.get("energy"):
+            _lv = int(ai_char.get("level", 1) or 1)
+            food = dict(food)
+            food["buff"] = {"type": "hp", "value": 10 + _lv * 2}
 
         scale = 0.8 if target == "both" else 1.0
         targets = []
